@@ -228,12 +228,18 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
   }
 }
 
-/** Whether two URIs name the same file; paths are case-insensitive on macOS and Windows. */
+/**
+ * Whether two URIs name the same file. Paths are compared in one Unicode form
+ * (macOS can report accented names decomposed), and case-insensitively on
+ * macOS and Windows.
+ */
 function isSameFile(a: vscode.Uri, b: vscode.Uri): boolean {
   if (a.scheme !== b.scheme || a.authority !== b.authority) {
     return false;
   }
-  return process.platform === 'linux' ? a.path === b.path : a.path.toLowerCase() === b.path.toLowerCase();
+  const pa = a.path.normalize();
+  const pb = b.path.normalize();
+  return process.platform === 'linux' ? pa === pb : pa.toLowerCase() === pb.toLowerCase();
 }
 
 function createNonce(): string {
