@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- Big-endian files compressed with a predictor (16- and 32-bit integers, floating point) are decoded correctly; they showed noise.
+- Big-endian images with 9 to 15 bits per sample (e.g. 12-bit) show the right values; their bytes were swapped.
+- 64-bit and 24-bit integer samples are supported.
+- NoData is matched the way GDAL matches it: float32 NoData written with fewer digits (e.g. `-3.4028235e+38`) and values float32 cannot hold exactly (e.g. `4294967295`) are now transparent, and no longer skew the contrast stretch.
+- The pixel readout reuses decoded tiles; it used to decode the tile or strip under the cursor again on every move, which was slow for large strips.
+- Sample formats that cannot be shown are reported when the file opens.
+
 ## 0.1.0
 
 - Tiled rendering: only the tiles in view are read, at the level of detail the zoom needs, coarse levels first; rendered tiles are kept for panning and zooming back.

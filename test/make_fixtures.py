@@ -1,9 +1,12 @@
 """Generates TIFF test files covering the formats the viewer supports.
 
-Requires: numpy, tifffile, imagecodecs, Pillow (with libtiff).
+Requires: numpy, tifffile, imagecodecs, Pillow (with libtiff); see requirements.txt.
 Usage: python3 test/make_fixtures.py
 """
 import os
+import struct
+import zlib
+
 import numpy as np
 import tifffile
 from PIL import Image
@@ -81,4 +84,121 @@ np.save(path('rgb8_reference.npy'), rgb8)
 # Lossy files are compared with libjpeg's decoding (through tifffile / imagecodecs).
 for name in ('rgb8_jpeg_rgb', 'bigtiff_rgb8_tiled_jpeg', 'ycbcr_jpeg'):
     np.save(path(name + '_reference.npy'), tifffile.imread(path(name + '.tif')))
+
+# ---------------------------------------------------------------------------
+# Sample layouts, byte orders, predictors and NoData. The reference values are
+# saved as float64 so that the tests can compare any sample type.
+
+
+def save_reference(name, values):
+    np.save(path(name.replace('.tif', '_reference.npy')), np.asarray(values, dtype=np.float64))
+
+
+def encode_samples(values, bits, byteorder):
+    """Sample bytes as TIFF stores them: a bit stream (most significant bit first,
+    rows padded to whole bytes) when samples do not fill whole bytes, otherwise
+    whole bytes in the file's byte order."""
+    h, w = values.shape
+    if bits % 8:
+        row_bytes = (w * bits + 7) // 8
+        out = bytearray(row_bytes * h)
+        for y in range(h):
+            pos = y * row_bytes * 8
+            for x in range(w):
+                v = int(values[y, x])
+                for b in range(bits - 1, -1, -1):
+                    if (v >> b) & 1:
+                        out[pos >> 3] |= 0x80 >> (pos & 7)
+                    pos += 1
+        return bytes(out)
+    order = 'little' if byteorder == '<' else 'big'
+    mask = (1 << bits) - 1
+    return b''.join((int(v) & mask).to_bytes(bits // 8, order) for v in values.ravel())
+
+
+def write_tiff(name, data, width, height, bits, byteorder='<', sample_format=1, compression=1, predictor=1):
+    """Minimal single-strip greyscale TIFF, for layouts tifffile cannot write."""
+    e = byteorder
+    tags = [
+        (256, 4, width), (257, 4, height), (258, 3, bits), (259, 3, compression),
+        (262, 3, 1), (273, 4, None), (277, 3, 1), (278, 4, height), (279, 4, len(data)),
+        (317, 3, predictor), (339, 3, sample_format),
+    ]
+    data_offset = 8 + 2 + 12 * len(tags) + 4
+    out = bytearray((b'II' if e == '<' else b'MM') + struct.pack(e + 'HI', 42, 8))
+    out += struct.pack(e + 'H', len(tags))
+    for tag, typ, value in tags:
+        value = data_offset if value is None else value
+        field = struct.pack(e + 'H', value) + b'\0\0' if typ == 3 else struct.pack(e + 'I', value)
+        out += struct.pack(e + 'HHI', tag, typ, 1) + field
+    out += struct.pack(e + 'I', 0) + data
+    with open(path(name), 'wb') as f:
+        f.write(out)
+
+
+eh, ew = 64, 80
+ey, ex = np.mgrid[0:eh, 0:ew]
+
+# Samples that do not fill whole bytes are a bit stream in either byte order.
+grad12 = (ex * 4095) // (ew - 1)
+for order, name in (('>', 'gray12_be.tif'), ('<', 'gray12_le.tif')):
+    write_tiff(name, encode_samples(grad12, 12, order), ew, eh, 12, order)
+    save_reference(name, grad12)
+
+u24 = ex * 200000 + ey
+write_tiff('uint24_le.tif', encode_samples(u24, 24, '<'), ew, eh, 24, '<')
+save_reference('uint24_le.tif', u24)
+i24 = (ex - 40) * 200000 - ey
+write_tiff('int24_be.tif', encode_samples(i24, 24, '>'), ew, eh, 24, '>', sample_format=2)
+save_reference('int24_be.tif', i24)
+
+# Predictors in big-endian files.
+u16 = (ex * 700 + ey * 3).astype(np.uint16)
+u32 = (ex * 70000 + ey).astype(np.uint32)
+f32e = (ex * 0.5 + ey * 0.25).astype(np.float32)
+for name, values in (('be_u16_pred2.tif', u16), ('be_u32_pred2.tif', u32), ('be_f32_pred3.tif', f32e)):
+    tifffile.imwrite(path(name), values, byteorder='>', compression='zlib', predictor=True)
+    save_reference(name, values)
+
+# 64-bit integers, with values that need more than 32 bits.
+u64 = (ex * 100000 + ey + 2**40).astype(np.uint64)
+tifffile.imwrite(path('uint64.tif'), u64)
+save_reference('uint64.tif', u64)
+i64 = ((ex - 40) * 100000 - ey - 2**40).astype(np.int64)
+tifffile.imwrite(path('int64_be.tif'), i64, byteorder='>')
+save_reference('int64_be.tif', i64)
+# Horizontal differencing of 64-bit samples (GDAL writes it; tifffile does not).
+raw = i64.view(np.uint64)
+diff = raw.copy()
+diff[:, 1:] = raw[:, 1:] - raw[:, :-1]
+write_tiff('int64_pred2.tif', zlib.compress(diff.astype('>u8').tobytes()), ew, eh, 64, '>',
+           sample_format=2, compression=8, predictor=2)
+save_reference('int64_pred2.tif', i64)
+
+f16 = (np.sin(ex / 10.0) * np.cos(ey / 8.0)).astype(np.float16)
+tifffile.imwrite(path('float16_le.tif'), f16)
+tifffile.imwrite(path('float16_be.tif'), f16, byteorder='>')
+save_reference('float16_le.tif', f16)
+save_reference('float16_be.tif', f16)
+i8 = (ex - 40).astype(np.int8)
+tifffile.imwrite(path('int8.tif'), i8)
+save_reference('int8.tif', i8)
+tifffile.imwrite(path('lerc_f32.tif'), f32e, compression='lerc', tile=(32, 32))
+save_reference('lerc_f32.tif', f32e)
+
+# NoData: float32's minimum written with fewer digits than GDAL uses, and
+# UINT32_MAX, which float32 cannot represent exactly.
+nodata_f32 = f32e.copy()
+nodata_f32[0:16, 0:16] = np.finfo(np.float32).min
+for name, text in (('nodata_f32_short.tif', '-3.4028235e+38'), ('nodata_f32_gdal.tif', '-3.4028234663852886e+38')):
+    tifffile.imwrite(path(name), nodata_f32, extratags=[(42113, 's', 0, text, True)])
+nodata_u32 = u32.copy()
+nodata_u32[0:16, 0:16] = 4294967295
+tifffile.imwrite(path('nodata_u32_max.tif'), nodata_u32, extratags=[(42113, 's', 0, '4294967295', True)])
+
+# One large compressed strip, to check that the pixel readout reuses decoded data.
+noise = np.random.default_rng(1).integers(0, 256, (1024, 1024), dtype=np.uint8)
+tifffile.imwrite(path('strip_cache.tif'), noise, compression='zlib', rowsperstrip=1024)
+np.save(path('strip_cache_reference.npy'), noise)
+
 print('fixtures written to', OUT)

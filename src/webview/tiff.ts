@@ -94,6 +94,10 @@ const SAMPLE_FORMAT_NAMES: Record<number, string> = {
 /** Longer text tags (e.g. embedded XML metadata) are cut in the info panel. */
 const MAX_TAG_TEXT = 1500;
 
+/** Typed arrays use the platform's byte order: little-endian everywhere VS Code runs. */
+const PLATFORM_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+const LERC = 34887;
+
 let decodersRegistered = false;
 
 /**
@@ -198,6 +202,13 @@ export interface Page {
   format: number;
   colorMap?: ArrayLike<number>;
   stats?: Stats;
+  /**
+   * NoData as decoded samples hold it: cast to the sample type, as GDAL does, so
+   * that float32 data tagged "-3.4028235e+38" (float32's minimum, written short) matches.
+   */
+  noDataSample: number | null;
+  /** NoData as region results hold it: they are float32, unless 8- or 16-bit unsigned. */
+  noDataValue: number | null;
 }
 
 export interface OpenedTiff {
@@ -449,10 +460,11 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
     sampleLabels: labels,
     tags,
   };
+  const unsupportedSamples = describeUnsupportedSamples(format, bitsPerSample);
   if (!SUPPORTED_COMPRESSIONS.has(compression)) {
     info.unsupported = `${compressionName} compression is not supported.`;
-  } else if (format === 3 && ![16, 32, 64].includes(bits)) {
-    info.unsupported = `${bits}-bit floating point samples are not supported.`;
+  } else if (unsupportedSamples) {
+    info.unsupported = unsupportedSamples;
   } else if (photometric === 6 && compression !== 7 && fd.hasTag(530)) {
     const subsampling = toArray(await tagValue(image, 530));
     if (subsampling.some((v) => v !== 1)) {
@@ -470,7 +482,32 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
     bits,
     format,
     colorMap,
+    noDataSample: noData === null ? null : format === 3 && bits === 32 ? Math.fround(noData) : noData,
+    noDataValue: noData === null ? null : Math.fround(noData),
   };
+}
+
+/** Why samples of this format and size cannot be shown, if they cannot. */
+function describeUnsupportedSamples(format: number, bitsPerSample: number[]): string | undefined {
+  const bits = bitsPerSample[0];
+  const kind = ({ 1: 'unsigned integer', 2: 'signed integer', 3: 'floating point' } as Record<number, string>)[format];
+  if (!kind) {
+    return `Sample format ${SAMPLE_FORMAT_NAMES[format] ?? format} is not supported.`;
+  }
+  const supported =
+    format === 1
+      ? (bits >= 1 && bits <= 32) || bits === 64
+      : format === 2
+        ? [8, 16, 24, 32, 64].includes(bits)
+        : [16, 32, 64].includes(bits);
+  if (!supported) {
+    return `${bits}-bit ${kind} samples are not supported.`;
+  }
+  // geotiff.js unpacks samples that do not fill whole bytes using the first sample's size.
+  if (bitsPerSample.some((b) => b !== bits) && bitsPerSample.some((b) => b % 8 !== 0)) {
+    return 'Samples of different sizes that do not fill whole bytes are not supported.';
+  }
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -576,45 +613,132 @@ interface Plane {
   offset: number;
 }
 
+/** Where and how the values of one sample are stored in a decoded tile or strip. */
+interface SampleLayout {
+  /** 1: unsigned integer, 2: signed integer, 3: floating point. */
+  format: number;
+  /** Bytes per value. */
+  bytes: number;
+  /** Bytes from one pixel's value to the next. */
+  pixelStride: number;
+  /** Byte offset of the value within a pixel. */
+  byteOffset: number;
+  /** Byte order of the decoded data, which is not always the file's (see layoutOf). */
+  littleEndian: boolean;
+  read: (view: DataView, offset: number) => number;
+}
+
 const TYPED_ARRAYS: Record<number, Record<number, new (buffer: ArrayBufferLike, offset: number, length: number) => Sample>> = {
   1: { 1: Uint8Array, 2: Uint16Array, 4: Uint32Array },
   2: { 1: Int8Array, 2: Int16Array, 4: Int32Array },
   3: { 4: Float32Array, 8: Float64Array },
 };
 
-function samplePlane(image: GeoTIFFImage, buffer: ArrayBufferLike, sample: number, pixels: number): Plane {
-  const bytes = image.getSampleByteSize(sample);
-  const planar = image.planarConfiguration;
-  const bytesPerPixel = planar === 1 ? image.getBytesPerPixel() : bytes;
-  let byteOffset = 0;
-  if (planar === 1) {
-    for (let i = 0; i < sample; i++) byteOffset += image.getSampleByteSize(i);
+const layouts = new WeakMap<GeoTIFFImage, Promise<SampleLayout[]>>();
+
+/** 64-bit integers, which geotiff.js cannot unpack: their tiles are decoded here (decodeWide). */
+function isWide(image: GeoTIFFImage): boolean {
+  const format = image.getSampleFormat(0);
+  return (format === 1 || format === 2) && image.getBitsPerSample(0) === 64;
+}
+
+/** How each sample of `image` is stored in its decoded tiles. */
+function layoutOf(image: GeoTIFFImage): Promise<SampleLayout[]> {
+  let layout = layouts.get(image);
+  if (!layout) {
+    layout = (async () => {
+      const spp = image.getSamplesPerPixel();
+      const formats = Array.from({ length: spp }, (_, i) => image.getSampleFormat(i));
+      const bits = Array.from({ length: spp }, (_, i) => image.getBitsPerSample(i));
+      const compression = Number((await tagValue(image, Tag.Compression)) ?? 1);
+      const predictor = Number((await tagValue(image, Tag.Predictor)) ?? 1);
+      // geotiff.js unpacks samples that do not fill whole bytes into 8, 16 or 32-bit values.
+      const unpacked = formats[0] === 1 && bits[0] % 8 !== 0 && bits[0] < 32;
+      const sizes = bits.map((b) => (unpacked ? (bits[0] <= 8 ? 1 : bits[0] <= 16 ? 2 : 4) : b / 8));
+      // Decoding leaves these in the platform's byte order: unpacked values, LERC, the
+      // floating point predictor, and horizontal differencing (see decoderFor).
+      const hostOrder = unpacked || compression === LERC || predictor === 3 || (predictor === 2 && sizes[0] > 1);
+      const littleEndian = hostOrder ? PLATFORM_LITTLE_ENDIAN : image.littleEndian;
+      const planar = image.planarConfiguration === 2;
+      const pixelBytes = sizes.reduce((sum, size) => sum + size, 0);
+      return sizes.map((bytes, s) => ({
+        format: formats[s],
+        bytes,
+        pixelStride: planar ? bytes : pixelBytes,
+        byteOffset: planar ? 0 : sizes.slice(0, s).reduce((sum, size) => sum + size, 0),
+        littleEndian,
+        read: valueReader(formats[s], bytes, littleEndian),
+      }));
+    })();
+    layouts.set(image, layout);
   }
-  const format = image.getSampleFormat(sample);
-  const bits = image.getBitsPerSample(sample);
+  return layout;
+}
+
+function valueReader(format: number, bytes: number, le: boolean): (view: DataView, offset: number) => number {
+  if (format === 3) {
+    if (bytes === 2) return (v, o) => float16(v.getUint16(o, le));
+    return bytes === 4 ? (v, o) => v.getFloat32(o, le) : (v, o) => v.getFloat64(o, le);
+  }
+  const signed = format === 2;
+  switch (bytes) {
+    case 1:
+      return signed ? (v, o) => v.getInt8(o) : (v, o) => v.getUint8(o);
+    case 2:
+      return signed ? (v, o) => v.getInt16(o, le) : (v, o) => v.getUint16(o, le);
+    case 3: {
+      const u24 = le
+        ? (v: DataView, o: number) => v.getUint8(o) | (v.getUint8(o + 1) << 8) | (v.getUint8(o + 2) << 16)
+        : (v: DataView, o: number) => (v.getUint8(o) << 16) | (v.getUint8(o + 1) << 8) | v.getUint8(o + 2);
+      return signed ? (v, o) => (u24(v, o) << 8) >> 8 : u24;
+    }
+    case 4:
+      return signed ? (v, o) => v.getInt32(o, le) : (v, o) => v.getUint32(o, le);
+    default:
+      return signed ? (v, o) => Number(v.getBigInt64(o, le)) : (v, o) => Number(v.getBigUint64(o, le));
+  }
+}
+
+function float16(bits: number): number {
+  const sign = bits & 0x8000 ? -1 : 1;
+  const exponent = (bits >> 10) & 0x1f;
+  const fraction = bits & 0x3ff;
+  if (exponent === 0) return sign * 2 ** -14 * (fraction / 1024);
+  if (exponent === 0x1f) return fraction ? NaN : sign * Infinity;
+  return sign * 2 ** (exponent - 15) * (1 + fraction / 1024);
+}
+
+/** One sample of every pixel of a decoded tile, viewed in place when the layout allows it. */
+function samplePlane(layout: SampleLayout, buffer: ArrayBufferLike, pixels: number): Plane {
+  const { format, bytes, pixelStride, byteOffset, littleEndian } = layout;
   const Ctor = TYPED_ARRAYS[format]?.[bytes];
   if (
     Ctor &&
-    !(format === 3 && bits === 16) &&
-    (bytes === 1 || image.littleEndian) &&
-    bytesPerPixel % bytes === 0 &&
+    (bytes === 1 || littleEndian === PLATFORM_LITTLE_ENDIAN) &&
+    pixelStride % bytes === 0 &&
     byteOffset % bytes === 0
   ) {
     return {
       array: new Ctor(buffer, 0, Math.floor(buffer.byteLength / bytes)),
-      stride: bytesPerPixel / bytes,
+      stride: pixelStride / bytes,
       offset: byteOffset / bytes,
     };
   }
-  // Big-endian multi-byte or float16 data: convert through a DataView.
+  // Other byte order, float16, 24- or 64-bit integers: convert through a DataView.
   const view = new DataView(buffer as ArrayBuffer);
-  const reader = image.getReaderForSample(sample);
-  const count = Math.min(pixels, Math.floor((buffer.byteLength - byteOffset) / bytesPerPixel) + 1);
+  const available = Math.floor((buffer.byteLength - byteOffset - bytes) / pixelStride) + 1;
+  const count = Math.max(0, Math.min(pixels, available));
   const array = new Float64Array(count);
-  for (let i = 0; i < count; i++) {
-    array[i] = reader.call(view, i * bytesPerPixel + byteOffset, image.littleEndian);
+  for (let i = 0, offset = byteOffset; i < count; i++, offset += pixelStride) {
+    array[i] = layout.read(view, offset);
   }
   return { array, stride: 1, offset: 0 };
+}
+
+/** One sample of one pixel of a decoded tile. */
+function sampleAt(layout: SampleLayout, buffer: ArrayBufferLike, pixel: number): number {
+  const offset = pixel * layout.pixelStride + layout.byteOffset;
+  return offset + layout.bytes <= buffer.byteLength ? layout.read(new DataView(buffer as ArrayBuffer), offset) : NaN;
 }
 
 // ---------------------------------------------------------------------------
@@ -664,11 +788,64 @@ function decoderFor(image: GeoTIFFImage): Promise<BaseDecoder> {
   if (!decoder) {
     decoder = (async () => {
       const compression = Number((await tagValue(image, Tag.Compression)) ?? 1);
-      return (await getDecoder(compression, await getDecoderParameters(compression, image.getFileDirectory()))) as BaseDecoder;
+      const parameters = await getDecoderParameters(compression, image.getFileDirectory());
+      const bytes = image.getBitsPerSample(0) / 8;
+      // geotiff.js undoes horizontal differencing in the platform's byte order and for
+      // at most 32 bits; big-endian data and 64-bit samples are done here instead.
+      if (parameters.predictor === 2 && (bytes === 2 || bytes === 4 || bytes === 8) && (!image.littleEndian || bytes === 8)) {
+        const inner = (await getDecoder(compression, { ...parameters, predictor: 1 })) as BaseDecoder;
+        const samples = parameters.planarConfiguration === 2 ? 1 : image.getSamplesPerPixel();
+        const swap = image.littleEndian !== PLATFORM_LITTLE_ENDIAN;
+        return {
+          decode: async (buffer: ArrayBufferLike) =>
+            undoDifferencing(await inner.decode(buffer), parameters.tileWidth * samples, samples, bytes, swap),
+        } as unknown as BaseDecoder;
+      }
+      return (await getDecoder(compression, parameters)) as BaseDecoder;
     })();
     decoders.set(image, decoder);
   }
   return decoder;
+}
+
+/**
+ * Undoes horizontal differencing (predictor 2) of a decoded block whose rows hold
+ * `rowValues` values, `samples` per pixel, and leaves it in the platform's byte order.
+ */
+function undoDifferencing(block: ArrayBufferLike, rowValues: number, samples: number, bytes: number, swap: boolean): ArrayBufferLike {
+  const values = Math.floor(block.byteLength / bytes);
+  if (swap) {
+    const b = new Uint8Array(block, 0, values * bytes);
+    for (let i = 0; i < b.length; i += bytes) {
+      for (let lo = i, hi = i + bytes - 1; lo < hi; lo++, hi--) {
+        const t = b[lo];
+        b[lo] = b[hi];
+        b[hi] = t;
+      }
+    }
+  }
+  if (bytes === 8) {
+    const a = new BigUint64Array(block, 0, values);
+    for (let row = 0; row + rowValues <= values; row += rowValues) {
+      for (let i = row + samples; i < row + rowValues; i++) a[i] += a[i - samples];
+    }
+  } else {
+    const a = bytes === 2 ? new Uint16Array(block, 0, values) : new Uint32Array(block, 0, values);
+    for (let row = 0; row + rowValues <= values; row += rowValues) {
+      for (let i = row + samples; i < row + rowValues; i++) a[i] += a[i - samples];
+    }
+  }
+  return block;
+}
+
+/** Decodes a tile of 64-bit integers, which geotiff.js' getTileOrStrip cannot unpack. */
+async function decodeWide(image: GeoTIFFImage, ty: number, data: ArrayBuffer, decoder: BaseDecoder): Promise<ArrayBufferLike> {
+  if (data.byteLength === 0) {
+    // Tiles that were never written (sparse files) read as zero.
+    const pixelBytes = image.planarConfiguration === 2 ? 8 : 8 * image.getSamplesPerPixel();
+    return new ArrayBuffer(image.getTileWidth() * image.getBlockHeight(ty) * pixelBytes);
+  }
+  return decoder.decode(data);
 }
 
 /**
@@ -701,10 +878,13 @@ async function readTile(
       await acquireTileRead(priority);
       try {
         const decoder = await decoderFor(image);
-        if (reduction === 1) {
-          return (await image.getTileOrStrip(tx, ty, sample, decoder)).data;
+        if (reduction !== 1) {
+          return (decoder as JpegDecoder).decodeScaled(await readTileBytes(image, tx, ty, sample), reduction);
         }
-        return (decoder as JpegDecoder).decodeScaled(await readTileBytes(image, tx, ty, sample), reduction);
+        if (isWide(image)) {
+          return decodeWide(image, ty, await readTileBytes(image, tx, ty, sample), decoder);
+        }
+        return (await image.getTileOrStrip(tx, ty, sample, decoder)).data;
       } finally {
         releaseTileRead();
       }
@@ -787,7 +967,7 @@ export async function readRegion(
   const samples = page.samples;
   const exact = ow === ww && oh === wh;
   const average = !exact && page.kind !== 'palette' && ww * wh <= AVERAGE_LIMIT;
-  const noData = page.info.noData;
+  const noData = page.noDataSample;
 
   let srcX: Int32Array | null = null;
   let srcY: Int32Array | null = null;
@@ -821,9 +1001,9 @@ export async function readRegion(
   const tileBytes = (tw * th * image.getBytesPerPixel()) / (reduction * reduction);
   const batchSize = Math.max(1, Math.min(MAX_BATCH_TILES * reduction, Math.floor(BATCH_BYTES / tileBytes)));
 
+  const layout = await layoutOf(image);
   const nearestType = (s: number): new (length: number) => Sample => {
-    const format = image.getSampleFormat(samples[s]);
-    const bytes = image.getSampleByteSize(samples[s]);
+    const { format, bytes } = layout[samples[s]];
     return format === 1 && bytes === 1 ? Uint8Array : format === 1 && bytes === 2 ? Uint16Array : Float32Array;
   };
   const out: Sample[] = samples.map((_, s) => (average ? new Float32Array(n) : new (nearestType(s))(n)));
@@ -839,7 +1019,7 @@ export async function readRegion(
     const cy1 = Math.min(y1, tileY + blockHeight);
     if (cx1 <= cx0 || cy1 <= cy0) return;
     const pixels = rtw * Math.ceil(blockHeight / reduction);
-    const planes = samples.map((sample, s) => samplePlane(image, planar === 1 ? buffers[0] : buffers[s], sample, pixels));
+    const planes = samples.map((sample, s) => samplePlane(layout[sample], planar === 1 ? buffers[0] : buffers[s], pixels));
 
     if (average) {
       // Each (possibly reduced) tile pixel goes to the output pixel of its centre.
@@ -927,10 +1107,22 @@ export async function readRegion(
   return { data: average ? finish(oh) : out, width: ow, height: oh };
 }
 
+/** Exact sample values of one full-resolution pixel, from the decoded tile cache. */
 export async function readPixel(page: Page, x: number, y: number): Promise<number[]> {
   const image = page.images[0];
-  const rasters = (await image.readRasters({ window: [x, y, x + 1, y + 1], interleave: false })) as unknown as Sample[];
-  return rasters.map((r) => Number(r[0]));
+  const layout = await layoutOf(image);
+  const tw = image.getTileWidth();
+  const th = image.getTileHeight();
+  const tx = Math.floor(x / tw);
+  const ty = Math.floor(y / th);
+  const pixel = (y - ty * th) * tw + (x - tx * tw);
+  // The pointer readout goes ahead of rendering work.
+  const urgent = () => -1;
+  if (image.planarConfiguration === 2) {
+    return Promise.all(layout.map(async (sample, s) => sampleAt(sample, await readTile(image, tx, ty, s, 1, urgent), pixel)));
+  }
+  const buffer = await readTile(image, tx, ty, 0, 1, urgent);
+  return layout.map((sample) => sampleAt(sample, buffer, pixel));
 }
 
 // ---------------------------------------------------------------------------
@@ -946,7 +1138,7 @@ export function computeStats(page: Page, data: Sample[]): Stats {
   const maxSamples = 1 << 20;
   const step = Math.max(1, Math.floor((length * bands.length) / maxSamples));
   const values: number[] = [];
-  const noData = page.info.noData;
+  const noData = page.noDataValue;
   for (const band of bands) {
     for (let i = 0; i < length; i += step) {
       const v = band[i];
@@ -996,7 +1188,7 @@ export function toRGBA(
   out = new Uint8ClampedArray(n * 4),
   stats = page.stats,
 ): Uint8ClampedArray {
-  const noData = page.info.noData;
+  const noData = page.noDataValue;
   const [lo, hi] = toneRange(page, tone, stats);
   const k = hi > lo ? 255 / (hi - lo) : 0;
   const mid = hi > lo ? 0 : 128;

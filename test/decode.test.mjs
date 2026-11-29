@@ -69,7 +69,14 @@ function loadNpy(name) {
   const headerLen = buf.readUInt16LE(8);
   const header = buf.subarray(10, 10 + headerLen).toString('latin1');
   const shape = /'shape': \(([^)]*)\)/.exec(header)[1].split(',').filter(Boolean).map(Number);
-  return { shape, data: new Uint8Array(buf.buffer, buf.byteOffset + 10 + headerLen) };
+  const descr = /'descr': '([^']+)'/.exec(header)[1];
+  const bytes = buf.subarray(10 + headerLen);
+  if (descr === '<f8') {
+    // Copied, since the file's buffer need not be 8-byte aligned.
+    return { shape, data: new Float64Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)) };
+  }
+  assert.equal(descr, '|u1', `unsupported reference type ${descr}`);
+  return { shape, data: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) };
 }
 
 function pixel(result, x, y) {
@@ -327,6 +334,76 @@ await test('nearest sampling for huge windows skips work', () =>
     const result = await render(page, [0, 0, 400, 300], 4, 3);
     assert.equal(result.width, 4);
     assert.equal(result.rgba.length, 4 * 3 * 4);
+  }),
+);
+
+console.log('Sample layouts and byte order');
+for (const name of [
+  'gray12_le.tif',
+  'gray12_be.tif',
+  'uint24_le.tif',
+  'int24_be.tif',
+  'be_u16_pred2.tif',
+  'be_u32_pred2.tif',
+  'be_f32_pred3.tif',
+  'uint64.tif',
+  'int64_be.tif',
+  'int64_pred2.tif',
+  'float16_le.tif',
+  'float16_be.tif',
+  'int8.tif',
+  'lerc_f32.tif',
+]) {
+  await test(name, () =>
+    withFixture(name, async (tiff) => {
+      const page = tiff.pages[0];
+      assert.equal(page.info.unsupported, undefined);
+      const ref = loadNpy(name.replace(/\.tif$/, '_reference.npy'));
+      const [h, w] = ref.shape;
+      // Full-resolution values (wide integers are held as float32 for display).
+      const region = await lib.readRegion(page, page.images[0], [0, 0, w, h], w, h);
+      let wrong = 0;
+      for (let i = 0; i < w * h; i++) {
+        if (Math.fround(region.data[0][i]) !== Math.fround(ref.data[i])) wrong++;
+      }
+      assert.equal(wrong, 0, `${wrong} of ${w * h} values differ`);
+      // The pixel readout gives exact values.
+      for (const [x, y] of [[0, 0], [w - 1, 0], [w >> 1, h >> 1], [w - 1, h - 1]]) {
+        assert.deepEqual(await lib.readPixel(page, x, y), [ref.data[y * w + x]], `readPixel(${x}, ${y})`);
+      }
+      return renderFull(page);
+    }),
+  );
+}
+
+console.log('NoData');
+for (const name of ['nodata_f32_short.tif', 'nodata_f32_gdal.tif', 'nodata_u32_max.tif']) {
+  await test(name, () =>
+    withFixture(name, async (tiff) => {
+      const page = tiff.pages[0];
+      const result = await renderFull(page);
+      assert.equal(pixel(result, 5, 5)[3], 0, 'NoData should be transparent');
+      assert.equal(pixel(result, 40, 40)[3], 255);
+      const { min, max } = page.stats;
+      assert.ok(min >= 0 && max < 6e6, `NoData must not count in the statistics (min ${min}, max ${max})`);
+      const small = await render(page, [0, 0, 80, 64], 40, 32);
+      assert.equal(pixel(small, 2, 2)[3], 0, 'NoData should be transparent when downsampled');
+      return result;
+    }),
+  );
+}
+
+console.log('Pixel readout');
+await test('readPixel reuses decoded strips', () =>
+  withFixture('strip_cache.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    const ref = loadNpy('strip_cache_reference.npy');
+    await render(page, [0, 0, 256, 256], 256, 256);
+    const readsBefore = tiff.reads();
+    for (const [x, y] of [[3, 7], [1000, 900], [512, 511]]) {
+      assert.deepEqual(await lib.readPixel(page, x, y), [ref.data[y * 1024 + x]]);
+    }
+    assert.equal(tiff.reads() - readsBefore, 0, 'readPixel should not read the strip again');
   }),
 );
 
