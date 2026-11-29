@@ -10,6 +10,10 @@
 - Sample formats that cannot be shown are reported when the file opens.
 - A file that changes on disk while it is loading no longer fails to open: reads asked before the change could be taken as answers to reads asked after it.
 - Files whose names contain `[`, `]`, `{`, `}`, `*` or `?` now reload when they change on disk.
+- Uncompressed images stored as one large strip (the default of tifffile and ImageJ) are read in parts of a few rows: showing any area no longer reads the whole image, a zoomed-out view reads only the rows it samples, and images over 512 MB no longer lose their lower part.
+- Pyramid levels stored in SubIFDs (OME-TIFF) are used.
+- A compressed strip too large for the tile cache is decoded once, not once for every tile in view.
+- A single read larger than 512 MB is reported as an error instead of being cut short.
 
 ## 0.1.0
 

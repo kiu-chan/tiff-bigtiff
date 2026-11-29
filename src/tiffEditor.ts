@@ -66,8 +66,12 @@ class TiffDocument implements vscode.CustomDocument {
 
   async read(range: ByteRange): Promise<Uint8Array> {
     await this.open();
+    if (range.length > MAX_READ_BYTES) {
+      // Cutting the read short would show wrong pixels without a word.
+      throw new Error(`Cannot read ${Math.round(range.length / 2 ** 20)} MB at once (the limit is ${MAX_READ_BYTES / 2 ** 20} MB).`);
+    }
     const start = Math.max(0, Math.min(range.offset, this.size));
-    const length = Math.max(0, Math.min(range.length, this.size - start, MAX_READ_BYTES));
+    const length = Math.max(0, Math.min(range.length, this.size - start));
     if (this.bytes) {
       return this.bytes.slice(start, start + length);
     }

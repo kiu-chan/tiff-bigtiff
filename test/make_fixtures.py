@@ -201,4 +201,33 @@ noise = np.random.default_rng(1).integers(0, 256, (1024, 1024), dtype=np.uint8)
 tifffile.imwrite(path('strip_cache.tif'), noise, compression='zlib', rowsperstrip=1024)
 np.save(path('strip_cache_reference.npy'), noise)
 
+# ---------------------------------------------------------------------------
+# Large files. Values follow formulas that the tests recompute.
+
+# Uncompressed, one strip per image or plane (tifffile's and ImageJ's default).
+uy, ux = np.mgrid[0:1536, 0:2048]
+tifffile.imwrite(path('uncompressed_u16.tif'), ((ux * 31 + uy * 17) % 65536).astype(np.uint16))
+py, px = np.mgrid[0:1000, 0:1200]
+planes = np.stack([(px + py) % 256, (px * 3) % 256, (py * 5) % 256]).astype(np.uint8)
+tifffile.imwrite(path('uncompressed_planar.tif'), planes, photometric='rgb', planarconfig='separate')
+# Several large strips (500 rows each).
+tifffile.imwrite(path('uncompressed_strips.tif'), np.moveaxis(planes, 0, -1), photometric='rgb', rowsperstrip=500)
+by, bx = np.mgrid[0:3000, 0:4000]
+tifffile.imwrite(path('uncompressed_1bit.tif'), ((bx // 7 + by // 5) % 2).astype(bool))
+
+# A compressed strip that decodes to more than the decoded tile cache holds (225 MB > 192 MiB).
+large = np.empty((15000, 15000), np.uint8)
+lx = np.arange(15000, dtype=np.int32)
+for y in range(0, 15000, 500):
+    large[y:y + 500] = (lx + 2 * np.arange(y, y + 500, dtype=np.int32)[:, None]) % 251
+tifffile.imwrite(path('large_strip.tif'), large, compression='zlib', rowsperstrip=15000)
+del large
+
+# Pyramid levels in SubIFDs, as in OME-TIFF.
+sub = (np.add.outer(np.arange(4096), np.arange(4096)) % 256).astype(np.uint8)
+with tifffile.TiffWriter(path('subifd_pyramid.tif'), bigtiff=True) as tw:
+    tw.write(sub, tile=(256, 256), compression='zlib', subifds=3)
+    for f in (2, 4, 8):
+        tw.write(sub[::f, ::f], tile=(256, 256), compression='zlib', subfiletype=1)
+
 print('fixtures written to', OUT)

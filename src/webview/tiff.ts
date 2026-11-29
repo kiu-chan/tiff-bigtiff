@@ -1,7 +1,7 @@
 import { addDecoder, BaseDecoder, GeoTIFF, getDecoder, type GeoTIFFImage } from 'geotiff';
 // Not exported from the package entry point.
 import { getDecoderParameters } from '../../node_modules/geotiff/dist-module/compression/index.js';
-import type { FileInfo, LevelInfo, PageInfo, PixelWindow, ToneMode } from '../shared/protocol';
+import { AVERAGE_LIMIT, type FileInfo, type LevelInfo, type PageInfo, type PixelWindow, type ToneMode } from '../shared/protocol';
 import { decodeCcitt } from './ccitt';
 import { JpegDecoder, usesNativeJpeg } from './jpeg';
 import type { MessageSource } from './messageSource';
@@ -20,8 +20,10 @@ const enum Tag {
   ImageDescription = 270,
   Make = 271,
   Model = 272,
+  StripOffsets = 273,
   SamplesPerPixel = 277,
   RowsPerStrip = 278,
+  StripByteCounts = 279,
   XResolution = 282,
   YResolution = 283,
   PlanarConfiguration = 284,
@@ -37,6 +39,7 @@ const enum Tag {
   ColorMap = 320,
   TileWidth = 322,
   TileLength = 323,
+  SubIFDs = 330,
   ExtraSamples = 338,
   SampleFormat = 339,
   Copyright = 33432,
@@ -279,19 +282,27 @@ export async function openTiff(source: MessageSource): Promise<OpenedTiff> {
     pages.push(...masks);
   }
 
-  for (const page of pages) {
-    page.images.sort((a, b) => b.getWidth() - a.getWidth());
-    page.info.levels = page.images.map(
-      (image): LevelInfo => ({
-        ifd: -1,
-        width: image.getWidth(),
-        height: image.getHeight(),
-        tileWidth: image.getTileWidth(),
-        tileHeight: image.getTileHeight(),
-      }),
-    );
-    page.info.levels[0].ifd = page.info.ifd;
-  }
+  // Pages at once, so that the reads of their SubIFDs and strip tables go
+  // together (a stack can have thousands of pages).
+  await Promise.all(
+    pages.map(async (page) => {
+      page.images.push(...(await subIfdLevels(tiff, page)));
+      page.images.sort((a, b) => b.getWidth() - a.getWidth());
+      for (const image of page.images) {
+        await chopStrips(image);
+      }
+      page.info.levels = page.images.map(
+        (image): LevelInfo => ({
+          ifd: -1,
+          width: image.getWidth(),
+          height: image.getHeight(),
+          tileWidth: image.getTileWidth(),
+          tileHeight: image.getTileHeight(),
+        }),
+      );
+      page.info.levels[0].ifd = page.info.ifd;
+    }),
+  );
 
   const t = tiff as unknown as { bigTiff: boolean; littleEndian: boolean };
   return {
@@ -305,6 +316,132 @@ export async function openTiff(source: MessageSource): Promise<OpenedTiff> {
       pages: pages.map((p) => p.info),
     },
   };
+}
+
+/**
+ * Reduced-resolution versions of a page stored in its SubIFDs (tag 330), as
+ * OME-TIFF and other writers store pyramids, rather than in the main IFD chain.
+ */
+async function subIfdLevels(tiff: GeoTIFF, page: Page): Promise<GeoTIFFImage[]> {
+  const full = page.images[0];
+  const offsets = toArray(await tagValue(full, Tag.SubIFDs));
+  if (offsets.length === 0) {
+    return [];
+  }
+  const t = tiff as unknown as {
+    parser: { parseFileDirectoryAt(offset: number): Promise<unknown> };
+    littleEndian: boolean;
+    cache: boolean;
+    source: unknown;
+  };
+  const Image = full.constructor as new (fd: unknown, littleEndian: boolean, cache: boolean, source: unknown) => GeoTIFFImage;
+  const candidates = await Promise.all(
+    offsets.map(async (offset) => {
+      try {
+        return new Image(await t.parser.parseFileDirectoryAt(offset), t.littleEndian, t.cache, t.source);
+      } catch {
+        return undefined; // a broken SubIFD is skipped, not fatal
+      }
+    }),
+  );
+  const levels: GeoTIFFImage[] = [];
+  for (const image of candidates) {
+    if (!image) continue;
+    // SubIFDs can also hold other things (thumbnails, raw data): keep smaller
+    // versions of the same samples with the same shape.
+    const reduced = (Number((await tagValue(image, Tag.NewSubfileType)) ?? 0) & 1) !== 0;
+    const sameSamples =
+      image.getSamplesPerPixel() === full.getSamplesPerPixel() &&
+      image.getBitsPerSample(0) === full.getBitsPerSample(0) &&
+      image.getSampleFormat(0) === full.getSampleFormat(0);
+    const smaller = image.getWidth() < full.getWidth() && image.getHeight() < full.getHeight();
+    const sameShape =
+      Math.abs(image.getWidth() / full.getWidth() - image.getHeight() / full.getHeight()) <
+      0.02 + 2 / Math.min(image.getWidth(), image.getHeight());
+    if (sameSamples && smaller && (reduced || sameShape)) {
+      levels.push(image);
+    }
+  }
+  return levels;
+}
+
+/** Uncompressed strips larger than this are read in parts (see chopStrips). */
+const CHOP_STRIP_BYTES = 1024 * 1024;
+/**
+ * Smallest size of the parts. Small parts let a zoomed-out view read only the
+ * rows it samples; parts in view are contiguous, so they are read together.
+ * Reads of this size or more bypass the byte block cache (MessageSource).
+ */
+const STRIP_PART_BYTES = 16 * 1024;
+/** Images whose strips were split: their blocks are raw bytes, cheap to read many at once. */
+const choppedImages = new WeakSet<GeoTIFFImage>();
+
+/**
+ * Splits large uncompressed strips into strips of a few rows, as libtiff does
+ * (STRIPCHOP). Many writers (tifffile, ImageJ) store an uncompressed image as a
+ * single strip, which would otherwise be read whole to show any part of it, and
+ * reading only the rows that a zoomed-out view samples saves most of the work.
+ * Only the loaded directory changes; geotiff.js then reads the parts as strips.
+ */
+async function chopStrips(image: GeoTIFFImage): Promise<void> {
+  const fd = image.getFileDirectory();
+  if (!fd.hasTag(Tag.StripOffsets)) {
+    return; // tiled
+  }
+  const compression = Number((await tagValue(image, Tag.Compression)) ?? 1);
+  const predictor = Number((await tagValue(image, Tag.Predictor)) ?? 1);
+  const spp = image.getSamplesPerPixel();
+  const bits = Array.from({ length: spp }, (_, i) => image.getBitsPerSample(i));
+  const planar = image.planarConfiguration === 2;
+  if (compression !== 1 || predictor !== 1 || (planar && bits.some((b) => b !== bits[0]))) {
+    return;
+  }
+  const width = image.getWidth();
+  const height = image.getHeight();
+  const rows = image.getTileHeight();
+  const rowBytes = Math.ceil((width * (planar ? bits[0] : bits.reduce((sum, b) => sum + b, 0))) / 8);
+  if (rows * rowBytes <= CHOP_STRIP_BYTES) {
+    return;
+  }
+  const planes = planar ? spp : 1;
+  const stripsPerPlane = Math.ceil(height / rows);
+  const offsets = toArray(await tagValue(image, Tag.StripOffsets));
+  const counts = toArray(await tagValue(image, Tag.StripByteCounts));
+  if (offsets.length < stripsPerPlane * planes || counts.length < stripsPerPlane * planes) {
+    return; // malformed: left to fail or work as it did
+  }
+  let part = Math.min(rows, Math.ceil(STRIP_PART_BYTES / rowBytes));
+  while (stripsPerPlane > 1 && rows % part !== 0) {
+    part--; // a part must not cross from one strip into the next
+  }
+  const partsPerPlane = Math.ceil(height / part);
+  const partOffsets = new Float64Array(partsPerPlane * planes);
+  const partCounts = new Float64Array(partsPerPlane * planes);
+  for (let p = 0; p < planes; p++) {
+    for (let j = 0; j < partsPerPlane; j++) {
+      const y = j * part;
+      const strip = p * stripsPerPlane + Math.floor(y / rows);
+      const start = (y % rows) * rowBytes;
+      partOffsets[p * partsPerPlane + j] = offsets[strip] + start;
+      // Truncated strips stay truncated.
+      partCounts[p * partsPerPlane + j] = Math.max(0, Math.min(Math.min(part, height - y) * rowBytes, counts[strip] - start));
+    }
+  }
+  const dir = fd as unknown as {
+    actualizedFields: Map<number, unknown>;
+    deferredFields: Map<number, unknown>;
+    deferredArrays: Map<number, unknown>;
+  };
+  for (const [tag, value] of [
+    [Tag.RowsPerStrip, part],
+    [Tag.StripOffsets, partOffsets],
+    [Tag.StripByteCounts, partCounts],
+  ] as const) {
+    dir.deferredFields.delete(tag);
+    dir.deferredArrays.delete(tag);
+    dir.actualizedFields.set(tag, value);
+  }
+  choppedImages.add(image);
 }
 
 async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
@@ -455,6 +592,7 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
     hasAlpha: hasAlpha || noData !== null || format === 3,
     noData,
     levels: [],
+    averaged: kind !== 'palette',
     toneAdjustable,
     fullRangeAvailable: toneAdjustable && format !== 3,
     sampleLabels: labels,
@@ -524,8 +662,8 @@ export class CancelledError extends Error {
 const BATCH_BYTES = 64 * 1024 * 1024;
 /** Tiles decoded concurrently by one region read. */
 const MAX_BATCH_TILES = 16;
-/** Above this many source pixels we sample (nearest) instead of averaging. */
-const AVERAGE_LIMIT = 96 * 1024 * 1024;
+/** Small blocks (parts of strips) are read this many bytes at a time, so that one round trip reads many. */
+const SMALL_BATCH_BYTES = 16 * 1024 * 1024;
 /** Recently decoded tiles are kept, since neighbouring display tiles often share them. */
 const TILE_CACHE_BYTES = 192 * 1024 * 1024;
 
@@ -782,6 +920,20 @@ const decoders = new WeakMap<GeoTIFFImage, Promise<BaseDecoder>>();
 const tileCache = new Map<string, ArrayBufferLike>();
 const tilesDecoding = new Map<string, Promise<ArrayBufferLike>>();
 let tileCacheBytes = 0;
+/**
+ * Decoded blocks larger than this (huge compressed strips) are kept apart:
+ * one would otherwise empty the cache, then be dropped itself, and be decoded
+ * again for every display tile that needs it.
+ */
+const LARGE_BLOCK_BYTES = TILE_CACHE_BYTES / 2;
+let largeBlock: { key: string; data: ArrayBufferLike } | undefined;
+
+/** Drops decoded tiles, e.g. while the viewer is hidden. */
+export function clearTileCache(): void {
+  tileCache.clear();
+  tileCacheBytes = 0;
+  largeBlock = undefined;
+}
 
 function decoderFor(image: GeoTIFFImage): Promise<BaseDecoder> {
   let decoder = decoders.get(image);
@@ -872,10 +1024,16 @@ async function readTile(
     tileCache.set(key, cached);
     return cached;
   }
+  if (largeBlock?.key === key) {
+    return largeBlock.data;
+  }
   let pending = tilesDecoding.get(key);
   if (!pending) {
+    // Parts of uncompressed strips need no decoding: they are not held back by
+    // the limit on decodes in flight, so that a batch of them is one round trip.
+    const limited = !choppedImages.has(image);
     pending = (async () => {
-      await acquireTileRead(priority);
+      if (limited) await acquireTileRead(priority);
       try {
         const decoder = await decoderFor(image);
         if (reduction !== 1) {
@@ -886,14 +1044,16 @@ async function readTile(
         }
         return (await image.getTileOrStrip(tx, ty, sample, decoder)).data;
       } finally {
-        releaseTileRead();
+        if (limited) releaseTileRead();
       }
     })();
     tilesDecoding.set(key, pending);
   }
   try {
     const data = await pending;
-    if (!tileCache.has(key)) {
+    if (data.byteLength > LARGE_BLOCK_BYTES) {
+      largeBlock = { key, data };
+    } else if (!tileCache.has(key)) {
       tileCache.set(key, data);
       tileCacheBytes += data.byteLength;
       for (const [oldKey, oldData] of tileCache) {
@@ -966,7 +1126,7 @@ export async function readRegion(
   const n = ow * oh;
   const samples = page.samples;
   const exact = ow === ww && oh === wh;
-  const average = !exact && page.kind !== 'palette' && ww * wh <= AVERAGE_LIMIT;
+  const average = !exact && page.info.averaged && ww * wh <= AVERAGE_LIMIT;
   const noData = page.noDataSample;
 
   let srcX: Int32Array | null = null;
@@ -999,7 +1159,10 @@ export async function readRegion(
   const rtw = tw / reduction;
   const planar = image.planarConfiguration;
   const tileBytes = (tw * th * image.getBytesPerPixel()) / (reduction * reduction);
-  const batchSize = Math.max(1, Math.min(MAX_BATCH_TILES * reduction, Math.floor(BATCH_BYTES / tileBytes)));
+  const batchSize = Math.max(
+    1,
+    Math.min(Math.max(MAX_BATCH_TILES * reduction, Math.floor(SMALL_BATCH_BYTES / tileBytes)), Math.floor(BATCH_BYTES / tileBytes)),
+  );
 
   const layout = await layoutOf(image);
   const nearestType = (s: number): new (length: number) => Sample => {
@@ -1079,25 +1242,30 @@ export async function readRegion(
     });
   };
 
+  // Blocks in row order. A batch may span rows of blocks: a strip image has a
+  // single block per row, and reading them one row at a time would be slow.
+  const blocks = tileRows.flatMap((ty) => tileCols.map((tx) => [tx, ty] as const));
   let done = 0;
-  for (const ty of tileRows) {
-    for (let i = 0; i < tileCols.length; i += batchSize) {
-      await options.waitTurn?.();
-      if (options.isCancelled?.()) {
-        throw new CancelledError();
-      }
-      await Promise.all(
-        tileCols.slice(i, i + batchSize).map(async (tx) => {
-          const buffers =
-            planar === 1
-              ? [await readTile(image, tx, ty, 0, reduction, options.priority)]
-              : await Promise.all(samples.map((sample) => readTile(image, tx, ty, sample, reduction, options.priority)));
-          processTile(tx, ty, buffers);
-          options.onProgress?.(++done, total);
-        }),
-      );
+  let rowsReported = 0;
+  for (let i = 0; i < blocks.length; i += batchSize) {
+    await options.waitTurn?.();
+    if (options.isCancelled?.()) {
+      throw new CancelledError();
     }
-    if (options.onRows) {
+    await Promise.all(
+      blocks.slice(i, i + batchSize).map(async ([tx, ty]) => {
+        const buffers =
+          planar === 1
+            ? [await readTile(image, tx, ty, 0, reduction, options.priority)]
+            : await Promise.all(samples.map((sample) => readTile(image, tx, ty, sample, reduction, options.priority)));
+        processTile(tx, ty, buffers);
+        options.onProgress?.(++done, total);
+      }),
+    );
+    const fullRows = Math.floor(Math.min(blocks.length, i + batchSize) / tileCols.length);
+    if (options.onRows && fullRows > rowsReported) {
+      rowsReported = fullRows;
+      const ty = tileRows[fullRows - 1];
       const bottom = Math.min(y1, ty * th + image.getBlockHeight(ty));
       const rows = average ? (bottom >= y1 ? oh : dstY![bottom - y0]) : lowerBound(srcY!, bottom);
       options.onRows(rows, () => finish(rows));

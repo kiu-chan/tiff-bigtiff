@@ -1,13 +1,14 @@
-import type {
-  FileInfo,
-  HostToWebview,
-  MainToWorker,
-  PageInfo,
-  PixelWindow,
-  TileSpec,
-  ToneMode,
-  WebviewToHost,
-  WorkerToMain,
+import {
+  AVERAGE_LIMIT,
+  type FileInfo,
+  type HostToWebview,
+  type MainToWorker,
+  type PageInfo,
+  type PixelWindow,
+  type TileSpec,
+  type ToneMode,
+  type WebviewToHost,
+  type WorkerToMain,
 } from '../shared/protocol';
 
 declare function acquireVsCodeApi(): { postMessage(message: WebviewToHost): void };
@@ -383,8 +384,9 @@ function tilesInView(page: PageInfo, z: number, visible: PixelWindow): TileSpec[
 
 /**
  * Estimated file tiles (or strips) a display tile needs, and their bytes. It
- * mirrors the worker: the smallest pyramid level with enough resolution, and
- * at most one file tile per output pixel when sampling sparsely.
+ * mirrors the worker (readRegion): the smallest pyramid level with enough
+ * resolution; every tile in the window when averaging, and at most one file
+ * tile per output pixel when sampling sparsely.
  */
 function estimate(page: PageInfo, spec: TileSpec): { tiles: number; bytes: number } {
   const [x0, y0, x1, y1] = spec.window;
@@ -397,7 +399,8 @@ function estimate(page: PageInfo, spec: TileSpec): { tiles: number; bytes: numbe
   const fy = level.height / page.height;
   const across = Math.ceil((x1 * fx) / level.tileWidth) - Math.floor((x0 * fx) / level.tileWidth);
   const down = Math.ceil((y1 * fy) / level.tileHeight) - Math.floor((y0 * fy) / level.tileHeight);
-  const count = Math.min(across, spec.outWidth) * Math.min(down, spec.outHeight);
+  const sparse = !page.averaged || (x1 - x0) * fx * (y1 - y0) * fy > AVERAGE_LIMIT;
+  const count = sparse ? Math.min(across, spec.outWidth) * Math.min(down, spec.outHeight) : across * down;
   return { tiles: count, bytes: count * level.tileWidth * level.tileHeight * bytesPerPixel };
 }
 

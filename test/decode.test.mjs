@@ -39,10 +39,12 @@ async function openFixture(name) {
   const handle = await open(join(fixtures, name), 'r');
   const size = (await handle.stat()).size;
   let reads = 0;
+  let bytes = 0;
   const source = new lib.MessageSource(size, async (ranges) => {
     reads++;
     return Promise.all(
       ranges.map(async ({ offset, length }) => {
+        bytes += length;
         const buf = new Uint8Array(length);
         const { bytesRead } = await handle.read(buf, 0, length, offset);
         return buf.buffer.slice(0, bytesRead);
@@ -50,7 +52,7 @@ async function openFixture(name) {
     );
   });
   const tiff = await lib.openTiff(source);
-  return { ...tiff, close: () => handle.close(), reads: () => reads };
+  return { ...tiff, close: () => handle.close(), reads: () => reads, bytes: () => bytes };
 }
 
 async function render(page, window, outWidth, outHeight, tone = 'minmax') {
@@ -404,6 +406,89 @@ await test('readPixel reuses decoded strips', () =>
       assert.deepEqual(await lib.readPixel(page, x, y), [ref.data[y * 1024 + x]]);
     }
     assert.equal(tiff.reads() - readsBefore, 0, 'readPixel should not read the strip again');
+  }),
+);
+
+console.log('Large files');
+await test('an uncompressed single strip is read in parts', () =>
+  withFixture('uncompressed_u16.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    assert.equal(page.info.layout, 'Strips of 1536 rows', 'the info panel shows the layout of the file');
+    assert.ok(page.info.levels[0].tileHeight <= 16, `parts of ${page.info.levels[0].tileHeight} rows`);
+    const before = tiff.bytes();
+    const region = await lib.readRegion(page, page.images[0], [1000, 700, 1256, 956], 256, 256);
+    const read = tiff.bytes() - before;
+    assert.ok(read < 1.5 * 2 ** 20, `${read} bytes read for a 256 × 256 window of a 6 MB strip`);
+    let wrong = 0;
+    for (let y = 0; y < 256; y++) {
+      for (let x = 0; x < 256; x++) {
+        if (region.data[0][y * 256 + x] !== ((1000 + x) * 31 + (700 + y) * 17) % 65536) wrong++;
+      }
+    }
+    assert.equal(wrong, 0, `${wrong} values differ`);
+    assert.deepEqual(await lib.readPixel(page, 2047, 1535), [(2047 * 31 + 1535 * 17) % 65536]);
+  }),
+);
+
+const planeValues = (x, y) => [(x + y) % 256, (x * 3) % 256, (y * 5) % 256];
+for (const name of ['uncompressed_planar.tif', 'uncompressed_strips.tif']) {
+  await test(`${name} is read in parts`, () =>
+    withFixture(name, async (tiff) => {
+      const page = tiff.pages[0];
+      assert.ok(page.info.levels[0].tileHeight < 100, `parts of ${page.info.levels[0].tileHeight} rows`);
+      // Across the boundary between the file's strips of 500 rows, and at the edges.
+      for (const [x, y] of [[0, 0], [17, 499], [18, 500], [19, 501], [1199, 999]]) {
+        assert.deepEqual(await lib.readPixel(page, x, y), planeValues(x, y), `readPixel(${x}, ${y})`);
+      }
+      const region = await lib.readRegion(page, page.images[0], [300, 480, 340, 520], 40, 40);
+      let wrong = 0;
+      for (let y = 0; y < 40; y++) {
+        for (let x = 0; x < 40; x++) {
+          const want = planeValues(300 + x, 480 + y);
+          for (let s = 0; s < 3; s++) if (region.data[s][y * 40 + x] !== want[s]) wrong++;
+        }
+      }
+      assert.equal(wrong, 0, `${wrong} values differ`);
+      return renderFull(page);
+    }),
+  );
+}
+
+await test('an uncompressed 1-bit strip is read in parts', () =>
+  withFixture('uncompressed_1bit.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    assert.ok(page.info.levels[0].tileHeight < 3000);
+    for (const [x, y] of [[0, 0], [6, 4], [7, 5], [3999, 2999], [1234, 2345]]) {
+      assert.deepEqual(await lib.readPixel(page, x, y), [(Math.floor(x / 7) + Math.floor(y / 5)) % 2], `readPixel(${x}, ${y})`);
+    }
+  }),
+);
+
+await test('a strip larger than the tile cache is decoded once', () =>
+  withFixture('large_strip.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    await render(page, [100, 100, 164, 164], 64, 64);
+    const readsBefore = tiff.reads();
+    const region = await lib.readRegion(page, page.images[0], [9000, 13000, 9064, 13064], 64, 64);
+    assert.equal(tiff.reads() - readsBefore, 0, 'the strip should not be read and decoded again');
+    assert.equal(region.data[0][65], (9001 + 2 * 13001) % 251);
+  }),
+);
+
+await test('subifd_pyramid.tif uses the levels in its SubIFDs', () =>
+  withFixture('subifd_pyramid.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    assert.equal(tiff.info.ifdCount, 1);
+    assert.deepEqual(
+      page.info.levels.map((l) => l.width),
+      [4096, 2048, 1024, 512],
+    );
+    const readsBefore = tiff.reads();
+    const preview = await render(page, [0, 0, 4096, 4096], 512, 512);
+    assert.equal(preview.image.getWidth(), 512, 'preview should come from the smallest level');
+    assert.ok(tiff.reads() - readsBefore < 20, `too many reads: ${tiff.reads() - readsBefore}`);
+    assert.deepEqual(pixel(preview, 100, 50), [176, 176, 176, 255]);
+    return preview;
   }),
 );
 

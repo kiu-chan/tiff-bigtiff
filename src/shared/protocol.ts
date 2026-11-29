@@ -18,6 +18,13 @@ export type PixelWindow = [number, number, number, number];
 
 export type ToneMode = 'minmax' | 'percentile' | 'full';
 
+/**
+ * Downsampled regions of up to this many source pixels are averaged (box
+ * filter), which reads every tile in them; larger ones are sampled (nearest
+ * pixel), which reads only the tiles that hold sample points.
+ */
+export const AVERAGE_LIMIT = 96 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Extension host <-> webview
 // ---------------------------------------------------------------------------
@@ -62,6 +69,8 @@ export interface PageInfo {
   noData: number | null;
   /** Full resolution first, then reduced-resolution overviews (largest first). */
   levels: LevelInfo[];
+  /** Whether downsampling averages pixels (up to AVERAGE_LIMIT); palette indices cannot be averaged. */
+  averaged: boolean;
   /** Whether the tone (contrast stretch) selector is meaningful for this page. */
   toneAdjustable: boolean;
   /** Whether "full range" makes sense (integer data). */
