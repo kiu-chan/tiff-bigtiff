@@ -94,6 +94,14 @@ let viewLevel = 0;
 let tilesTimer: ReturnType<typeof setTimeout> | undefined;
 let requestCounter = 0;
 let pixelReq = 0;
+/**
+ * Reads relayed to the extension host, by an id unique for the life of the page,
+ * mapped to the worker's own request id. A new worker (after a reload) numbers
+ * its requests from 1 again, so the worker's ids cannot be sent as they are: a
+ * late answer for the previous worker would be taken as an answer for the new one.
+ */
+const hostReads = new Map<number, number>();
+let hostReadCounter = 0;
 /** Dimensions of the page last shown, to keep the view across file reloads. */
 let shownSize = '';
 
@@ -116,14 +124,19 @@ async function createWorker(): Promise<Worker> {
   const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
   const w = new Worker(url);
   URL.revokeObjectURL(url);
-  w.onmessage = (event: MessageEvent<WorkerToMain>) => void onWorkerMessage(event.data);
-  w.onerror = (event) => showMessage(`Decoder error: ${event.message}`);
+  w.onmessage = (event: MessageEvent<WorkerToMain>) => {
+    if (w === worker) void onWorkerMessage(event.data);
+  };
+  w.onerror = (event) => {
+    if (w === worker) showMessage(`Decoder error: ${event.message}`);
+  };
   return w;
 }
 
 async function start(fileSize: number): Promise<void> {
   worker?.terminate();
   worker = undefined;
+  hostReads.clear();
   info = undefined;
   clearTiles();
   showMessage(undefined);
@@ -156,9 +169,12 @@ function clearTiles(): void {
 
 async function onWorkerMessage(message: WorkerToMain): Promise<void> {
   switch (message.type) {
-    case 'read':
-      vscode.postMessage({ type: 'read', id: message.id, ranges: message.ranges });
+    case 'read': {
+      const id = ++hostReadCounter;
+      hostReads.set(id, message.id);
+      vscode.postMessage({ type: 'read', id, ranges: message.ranges });
       break;
+    }
     case 'opened': {
       info = message.info;
       const pixels = info.pages.reduce((sum, p) => sum + p.levels.reduce((s, l) => s + l.width * l.height, 0), 0);
@@ -921,17 +937,27 @@ window.addEventListener('message', (event: MessageEvent<HostToWebview>) => {
       void start(message.fileSize);
       break;
     case 'readResult': {
+      const id = hostReads.get(message.id);
+      if (id === undefined) {
+        break; // asked by a worker that has been replaced
+      }
+      hostReads.delete(message.id);
       const buffers = message.data.map((chunk) =>
         chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
           ? (chunk.buffer as ArrayBuffer)
           : (chunk.slice().buffer as ArrayBuffer),
       );
-      postToWorker({ type: 'readResult', id: message.id, data: buffers }, buffers);
+      postToWorker({ type: 'readResult', id, data: buffers }, buffers);
       break;
     }
-    case 'readError':
-      postToWorker({ type: 'readError', id: message.id, message: message.message });
+    case 'readError': {
+      const id = hostReads.get(message.id);
+      if (id !== undefined) {
+        hostReads.delete(message.id);
+        postToWorker({ type: 'readError', id, message: message.message });
+      }
       break;
+    }
   }
 });
 

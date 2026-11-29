@@ -24,10 +24,14 @@ class TiffDocument implements vscode.CustomDocument {
   private changeTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(readonly uri: vscode.Uri) {
+    // Watch the folder (not recursively) for this file. A pattern made from the
+    // file name would misread names with glob characters, such as "scan[1].tif".
     const folder = vscode.Uri.joinPath(uri, '..');
-    const name = uri.path.slice(uri.path.lastIndexOf('/') + 1);
-    this.watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, name));
-    const onChange = () => {
+    this.watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, '*'));
+    const onChange = (changed: vscode.Uri) => {
+      if (!isSameFile(changed, uri)) {
+        return;
+      }
       clearTimeout(this.changeTimer);
       this.changeTimer = setTimeout(() => void this.reopen(), 300);
     };
@@ -222,6 +226,14 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
 </body>
 </html>`;
   }
+}
+
+/** Whether two URIs name the same file; paths are case-insensitive on macOS and Windows. */
+function isSameFile(a: vscode.Uri, b: vscode.Uri): boolean {
+  if (a.scheme !== b.scheme || a.authority !== b.authority) {
+    return false;
+  }
+  return process.platform === 'linux' ? a.path === b.path : a.path.toLowerCase() === b.path.toLowerCase();
 }
 
 function createNonce(): string {

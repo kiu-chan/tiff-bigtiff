@@ -8,6 +8,8 @@
 - NoData is matched the way GDAL matches it: float32 NoData written with fewer digits (e.g. `-3.4028235e+38`) and values float32 cannot hold exactly (e.g. `4294967295`) are now transparent, and no longer skew the contrast stretch.
 - The pixel readout reuses decoded tiles; it used to decode the tile or strip under the cursor again on every move, which was slow for large strips.
 - Sample formats that cannot be shown are reported when the file opens.
+- A file that changes on disk while it is loading no longer fails to open: reads asked before the change could be taken as answers to reads asked after it.
+- Files whose names contain `[`, `]`, `{`, `}`, `*` or `?` now reload when they change on disk.
 
 ## 0.1.0
 
