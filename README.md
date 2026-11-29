@@ -47,7 +47,8 @@ This viewer is registered as the default editor for TIFF files. To open a file w
 npm install
 npm run build          # bundle into dist/
 npm run typecheck
-python3 test/make_fixtures.py   # needs numpy, tifffile, imagecodecs, Pillow
+pip install -r test/requirements.txt
+python3 test/make_fixtures.py   # writes test/fixtures/
 npm test               # decoder tests against the fixtures
 npm run package        # build tiff-bigtiff-<version>.vsix
 ```

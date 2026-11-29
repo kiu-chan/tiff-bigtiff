@@ -1,0 +1,6 @@
+# Writes the test fixtures (test/make_fixtures.py). Pinned so that the files,
+# and the reference values decoded from lossy ones, stay the same.
+numpy==2.0.2
+tifffile==2024.8.30
+imagecodecs==2024.12.30
+Pillow==11.3.0
