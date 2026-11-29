@@ -33,7 +33,9 @@ export type HostToWebview =
   | { type: 'init'; fileName: string; fileSize: number }
   | { type: 'readResult'; id: number; data: Uint8Array[] }
   | { type: 'readError'; id: number; message: string }
-  | { type: 'reload'; fileSize: number };
+  | { type: 'reload'; fileSize: number }
+  /** The editor was hidden (another tab in front) or shown again. */
+  | { type: 'visibility'; visible: boolean };
 
 export type WebviewToHost =
   | { type: 'ready' }
@@ -115,7 +117,9 @@ export type MainToWorker =
       tone: ToneMode;
       tiles: TileSpec[];
     }
-  | { type: 'pixel'; reqId: number; page: number; x: number; y: number };
+  | { type: 'pixel'; reqId: number; page: number; x: number; y: number }
+  /** The viewer is hidden: stop rendering and drop decoded data. */
+  | { type: 'trim' };
 
 export type WorkerToMain =
   | { type: 'read'; id: number; ranges: ByteRange[] }

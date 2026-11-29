@@ -11,7 +11,20 @@ import {
   type WorkerToMain,
 } from '../shared/protocol';
 
-declare function acquireVsCodeApi(): { postMessage(message: WebviewToHost): void };
+/** What is restored when VS Code recreates the webview (e.g. after a restart). */
+interface SavedState {
+  page: number;
+  tone: ToneMode;
+  info: boolean;
+  /** Fitted to the window, or zoomed with the stage centre on image pixel (cx, cy). */
+  view: { fit: 'auto' | 'fit' } | { scale: number; cx: number; cy: number };
+}
+
+declare function acquireVsCodeApi(): {
+  postMessage(message: WebviewToHost): void;
+  getState(): SavedState | undefined;
+  setState(state: SavedState): void;
+};
 declare global {
   interface Window {
     TIFF_WORKER_URL: string;
@@ -103,6 +116,11 @@ let pixelReq = 0;
  */
 const hostReads = new Map<number, number>();
 let hostReadCounter = 0;
+/** The editor is hidden behind another tab: nothing is rendered meanwhile. */
+let hidden = false;
+/** View state from before the webview was recreated, applied when the file has opened. */
+let restore = vscode.getState();
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
 /** Dimensions of the page last shown, to keep the view across file reloads. */
 let shownSize = '';
 
@@ -181,7 +199,17 @@ async function onWorkerMessage(message: WorkerToMain): Promise<void> {
       const pixels = info.pages.reduce((sum, p) => sum + p.levels.reduce((s, l) => s + l.width * l.height, 0), 0);
       bytesPerPixel = pixels ? info.fileSize / pixels : 1;
       setupPages();
-      selectPage(Math.min(pageIndex, info.pages.length - 1), true);
+      const saved = restore;
+      restore = undefined;
+      if (saved) {
+        pageIndex = Number.isInteger(saved.page) ? saved.page : 0;
+        tone = saved.tone === 'percentile' || saved.tone === 'full' ? saved.tone : 'minmax';
+        setInfoVisible(saved.info === true);
+      }
+      selectPage(Math.max(0, Math.min(pageIndex, info.pages.length - 1)), true);
+      if (saved && currentPage()) {
+        applySavedView(saved.view);
+      }
       break;
     }
     case 'openError':
@@ -407,12 +435,13 @@ function estimate(page: PageInfo, spec: TileSpec): { tiles: number; bytes: numbe
 function scheduleTiles(delay = 120): void {
   clearTimeout(tilesTimer);
   tilesTimer = setTimeout(updateTiles, delay);
+  scheduleSave();
 }
 
 /** Asks the worker for the tiles the current view needs, coarse levels first. */
 function updateTiles(): void {
   const page = currentPage();
-  if (!page || page.unsupported || !worker) {
+  if (!page || page.unsupported || !worker || hidden) {
     return;
   }
   const visible = visibleWindow(page);
@@ -465,6 +494,88 @@ function updateTiles(): void {
   );
   updateProgress();
   postToWorker({ type: 'tiles', generation, page: pageIndex, tone, tiles: list });
+}
+
+/**
+ * The editor was hidden: keep the tiles that draw the current view (and the
+ * overview), drop the rest, and have the worker stop and drop its data.
+ */
+function trimForHidden(): void {
+  clearTimeout(tilesTimer);
+  const page = currentPage();
+  const visible = page && visibleWindow(page);
+  const top = page ? topLevel(page) : -1;
+  for (const [id, tile] of tiles) {
+    const shown =
+      visible &&
+      tile.z >= viewLevel - 2 &&
+      tile.window[0] < visible[2] &&
+      tile.window[2] > visible[0] &&
+      tile.window[1] < visible[3] &&
+      tile.window[3] > visible[1];
+    if (tile.z !== top && !shown) {
+      tile.bitmap.close();
+      tilePixels -= tile.bitmap.width * tile.bitmap.height;
+      tiles.delete(id);
+    }
+  }
+  requested = new Map();
+  lastRequest = '';
+  updateProgress();
+  postToWorker({ type: 'trim' });
+}
+
+function setVisible(visible: boolean): void {
+  hidden = !visible;
+  if (hidden) {
+    trimForHidden();
+  } else {
+    lastRequest = '';
+    scheduleTiles(0);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Saved view state
+// ---------------------------------------------------------------------------
+
+function scheduleSave(): void {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveState, 300);
+}
+
+function saveState(): void {
+  const page = currentPage();
+  if (!info || !page || !stage.clientWidth || !stage.clientHeight) {
+    return; // nothing shown yet, or hidden (no size)
+  }
+  vscode.setState({
+    page: pageIndex,
+    tone,
+    info: !infoPanel.hidden,
+    view: fitMode
+      ? { fit: fitMode }
+      : {
+          scale: view.scale,
+          cx: (stage.clientWidth / 2 - view.tx) / view.scale,
+          cy: (stage.clientHeight / 2 - view.ty) / view.scale,
+        },
+  });
+}
+
+function applySavedView(saved: SavedState['view'] | undefined): void {
+  if (!saved) {
+    return;
+  }
+  if ('fit' in saved) {
+    fitMode = saved.fit === 'fit' ? 'fit' : 'auto';
+  } else if ([saved.scale, saved.cx, saved.cy].every(Number.isFinite) && saved.scale > 0) {
+    fitMode = undefined;
+    view.scale = Math.min(maxScale(), Math.max(minScale(), saved.scale));
+    view.tx = stage.clientWidth / 2 - saved.cx * view.scale;
+    view.ty = stage.clientHeight / 2 - saved.cy * view.scale;
+  }
+  layout(0);
 }
 
 function updateProgress(): void {
@@ -748,9 +859,14 @@ function renderInfo(): void {
   );
 }
 
+function setInfoVisible(visible: boolean): void {
+  infoPanel.hidden = !visible;
+  infoToggle.setAttribute('aria-pressed', String(visible));
+  scheduleSave();
+}
+
 function toggleInfo(): void {
-  infoPanel.hidden = !infoPanel.hidden;
-  infoToggle.setAttribute('aria-pressed', String(!infoPanel.hidden));
+  setInfoVisible(infoPanel.hidden);
 }
 
 // ---------------------------------------------------------------------------
@@ -961,6 +1077,9 @@ window.addEventListener('message', (event: MessageEvent<HostToWebview>) => {
       }
       break;
     }
+    case 'visibility':
+      setVisible(message.visible);
+      break;
   }
 });
 

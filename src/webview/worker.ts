@@ -3,6 +3,7 @@ import { MessageSource } from './messageSource';
 import {
   CancelledError,
   chooseLevel,
+  clearTileCache,
   computeStats,
   openTiff,
   readPixel,
@@ -40,6 +41,7 @@ function requestBytes(ranges: ByteRange[]): Promise<ArrayBuffer[]> {
 // Rendering
 // ---------------------------------------------------------------------------
 
+let source: MessageSource | undefined;
 let opened: Promise<OpenedTiff> | undefined;
 
 type TilesMessage = Extract<MainToWorker, { type: 'tiles' }>;
@@ -105,6 +107,21 @@ function rawPut(key: string, value: RegionResult): void {
 function cancel(job: Job): void {
   job.cancelled = true;
   job.resume?.();
+}
+
+/** The viewer is hidden: stops all rendering and drops decoded data, keeping only page statistics. */
+function trim(): void {
+  for (const job of [...running.values(), ...paused.values()]) {
+    cancel(job);
+  }
+  running.clear();
+  paused.clear();
+  queue = [];
+  wanted = undefined;
+  rawCache.clear();
+  rawCacheBytes = 0;
+  clearTileCache();
+  source?.clearCache();
 }
 
 function setWanted(message: TilesMessage): void {
@@ -311,7 +328,7 @@ scope.onmessage = (event) => {
   const message = event.data;
   switch (message.type) {
     case 'open': {
-      const source = new MessageSource(message.fileSize, requestBytes);
+      source = new MessageSource(message.fileSize, requestBytes);
       opened = openTiff(source);
       opened.then(
         (tiff) => post({ type: 'opened', info: tiff.info }),
@@ -332,6 +349,9 @@ scope.onmessage = (event) => {
       break;
     case 'pixel':
       void handlePixel(message);
+      break;
+    case 'trim':
+      trim();
       break;
   }
 };

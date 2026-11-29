@@ -40,6 +40,9 @@ jobs:
 
       - run: npm test
 
+      # The webview in headless Chrome (preinstalled on GitHub's Ubuntu runners).
+      - run: npm run test:browser
+
       # Runs vscode:prepublish (typecheck and production build) like a release would.
       - name: Package
         run: npx vsce package

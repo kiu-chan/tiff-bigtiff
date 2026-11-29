@@ -20,7 +20,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8` or `.tf2` file and it opens in the view
 - **High bit depth and float data** are contrast-stretched: *min–max*, *2%–98%*, or the *full range* of the data type. NaN and GDAL NoData pixels are shown as transparent and left out of the statistics.
 - **Pixel readout**: the status bar shows the coordinates and the raw sample values under the cursor.
 - **Info panel**: format, byte order, dimensions, bit depth, compression, tiling, pyramid levels, and common tags (description, software, date, resolution, GeoTIFF EPSG code, …).
-- Reloads automatically when the file changes on disk.
+- Reloads automatically when the file changes on disk, and restores the page, contrast, info panel and view when VS Code reopens the editor.
 
 ![A float32 elevation model with a 2%–98% contrast stretch: the sea is NoData and shows as transparent, the info panel lists the file's structure and GeoTIFF code, and the status bar shows the value under the cursor](images/screenshot-elevation.png)
 
@@ -53,6 +53,7 @@ npm run typecheck
 pip install -r test/requirements.txt
 python3 test/make_fixtures.py   # writes test/fixtures/
 npm test               # decoder tests against the fixtures
+npm run test:browser   # the webview in headless Chrome (set CHROME if it is not found)
 npm run package        # build tiff-bigtiff-<version>.vsix
 ```
 

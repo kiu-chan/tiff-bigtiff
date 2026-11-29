@@ -44,6 +44,11 @@ export class MessageSource {
     this.cache.clear();
   }
 
+  /** Drops the cached blocks (reads in flight complete as usual). */
+  clearCache(): void {
+    this.cache.clear();
+  }
+
   fetch(slices: ByteRange[]): Promise<ArrayBuffer[]> {
     return Promise.all(slices.map((slice) => this.fetchSlice(slice)));
   }

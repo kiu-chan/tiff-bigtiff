@@ -230,4 +230,19 @@ with tifffile.TiffWriter(path('subifd_pyramid.tif'), bigtiff=True) as tw:
     for f in (2, 4, 8):
         tw.write(sub[::f, ::f], tile=(256, 256), compression='zlib', subfiletype=1)
 
+# ---------------------------------------------------------------------------
+# Decoded by the browser only (test/browser).
+
+tifffile.imwrite(path('webp_rgb.tif'), rgb8, photometric='rgb', compression='webp', tile=(128, 128))
+# YCbCr JPEG tiles without overviews: zoomed out, they are decoded at reduced size.
+# tifffile takes YCbCr input for photometric='ycbcr' (JFIF conversion).
+gy, gx = np.mgrid[0:4096, 0:4096].astype(np.float32)
+r, g, b = gx * 255 / 4095, gy * 255 / 4095, np.full_like(gx, 128)
+ycc = np.stack([0.299 * r + 0.587 * g + 0.114 * b,
+                128 - 0.168736 * r - 0.331264 * g + 0.5 * b,
+                128 + 0.5 * r - 0.418688 * g - 0.081312 * b], -1)
+tifffile.imwrite(path('ycbcr_jpeg_tiled.tif'), np.clip(np.round(ycc), 0, 255).astype(np.uint8),
+                 photometric='ycbcr', compression='jpeg', tile=(256, 256))
+del gy, gx, r, g, b, ycc
+
 print('fixtures written to', OUT)

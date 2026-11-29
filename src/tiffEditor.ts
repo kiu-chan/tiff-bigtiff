@@ -140,13 +140,25 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
     const post = (message: HostToWebview) => webview.postMessage(message);
     const fileName = document.uri.path.slice(document.uri.path.lastIndexOf('/') + 1);
 
+    // The webview is kept when hidden (retainContextWhenHidden); it drops most of
+    // its decoded data meanwhile, and does no work.
+    let visible = panel.visible;
     const disposables: vscode.Disposable[] = [];
     disposables.push(
+      panel.onDidChangeViewState(() => {
+        if (panel.visible !== visible) {
+          visible = panel.visible;
+          void post({ type: 'visibility', visible });
+        }
+      }),
       webview.onDidReceiveMessage(async (message: WebviewToHost) => {
         switch (message.type) {
           case 'ready':
             await document.open().catch(() => undefined);
             void post({ type: 'init', fileName, fileSize: document.size });
+            if (!visible) {
+              void post({ type: 'visibility', visible });
+            }
             break;
           case 'read':
             try {

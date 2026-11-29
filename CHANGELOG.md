@@ -14,6 +14,8 @@
 - Pyramid levels stored in SubIFDs (OME-TIFF) are used.
 - A compressed strip too large for the tile cache is decoded once, not once for every tile in view.
 - A single read larger than 512 MB is reported as an error instead of being cut short.
+- While its tab is hidden, the viewer stops loading and drops the decoded data it is not showing (up to several hundred MB per file), and carries on when shown again.
+- The page, contrast stretch, info panel and view (zoom and position) are restored when VS Code reopens the editor.
 
 ## 0.1.0
 
