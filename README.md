@@ -59,6 +59,10 @@ npm run package        # build tiff-bigtiff-<version>.vsix
 
 Press <kbd>F5</kbd> in VS Code to launch an Extension Development Host.
 
+### Releasing
+
+Set the version in `package.json` and write its section in `CHANGELOG.md`, then push a tag `v<version>`. The [release workflow](.github/workflows/release.yml) tests, packages, publishes to the Visual Studio Marketplace and Open VSX (with the repository secrets `VSCE_PAT` and `OVSX_PAT`), and makes a GitHub release with the `.vsix`.
+
 ### How it works
 
 - `src/tiffEditor.ts`: the custom editor in the extension host. It serves byte ranges of the file with positional reads.

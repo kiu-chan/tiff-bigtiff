@@ -82,7 +82,7 @@
     "vscode:prepublish": "npm run typecheck && node esbuild.mjs --production",
     "package": "vsce package",
     "publish:vsce": "vsce publish",
-    "publish:ovsx": "npx --yes ovsx publish",
+    "publish:ovsx": "npx --yes ovsx@1.4.0 publish",
     "test:browser": "npm run build && node test/browser/run.mjs"
   },
   "devDependencies": {
