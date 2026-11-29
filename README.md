@@ -4,6 +4,8 @@ View **TIFF** and **BigTIFF** images directly in VS Code, including files far la
 
 Open any `.tif`, `.tiff`, `.btf`, `.tf8` or `.tf2` file and it opens in the viewer.
 
+![A 4096 × 4096 shaded relief map of synthetic terrain, stored as JPEG tiles with overviews, fitted to the window](images/screenshot-relief.jpg)
+
 ## Features
 
 - **Classic TIFF and BigTIFF** (64-bit offsets), little- and big-endian.
@@ -19,6 +21,8 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8` or `.tf2` file and it opens in the view
 - **Pixel readout**: the status bar shows the coordinates and the raw sample values under the cursor.
 - **Info panel**: format, byte order, dimensions, bit depth, compression, tiling, pyramid levels, and common tags (description, software, date, resolution, GeoTIFF EPSG code, …).
 - Reloads automatically when the file changes on disk.
+
+![A float32 elevation model with a 2%–98% contrast stretch: the sea is NoData and shows as transparent, the info panel lists the file's structure and GeoTIFF code, and the status bar shows the value under the cursor](images/screenshot-elevation.png)
 
 ## Controls
 
