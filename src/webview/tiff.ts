@@ -884,12 +884,16 @@ export class CancelledError extends Error {
   }
 }
 
-/** Upper bound for the decoded tiles held at once by one region read, in bytes. */
-const BATCH_BYTES = 64 * 1024 * 1024;
-/** Tiles decoded concurrently by one region read. */
-const MAX_BATCH_TILES = 16;
+/**
+ * A region is read in batches of tiles, two at a time: one is resampled while
+ * the next is read and decoded. A batch holds up to this many bytes of decoded
+ * tiles (a region read, twice that).
+ */
+const BATCH_BYTES = 32 * 1024 * 1024;
+/** Tiles in a batch, when they are large. */
+const MAX_BATCH_TILES = 8;
 /** Small blocks (parts of strips) are read this many bytes at a time, so that one round trip reads many. */
-const SMALL_BATCH_BYTES = 16 * 1024 * 1024;
+const SMALL_BATCH_BYTES = 8 * 1024 * 1024;
 /** Recently decoded tiles are kept, since neighbouring display tiles often share them. */
 const TILE_CACHE_BYTES = 192 * 1024 * 1024;
 
@@ -1204,7 +1208,7 @@ function layoutOf(image: GeoTIFFImage): Promise<SampleLayout[]> {
       const unpacked = formats[0] === 1 && bits[0] % 8 !== 0 && bits[0] < 32;
       const sizes = bits.map((b) => (unpacked ? (bits[0] <= 8 ? 1 : bits[0] <= 16 ? 2 : 4) : b / 8));
       // Decoding leaves these in the platform's byte order: unpacked values, LERC, JPEG 2000,
-      // the floating point predictor, and horizontal differencing (see decoderFor).
+      // the floating point predictor, and horizontal differencing (see decoderSpec).
       const hostOrder =
         unpacked || compression === LERC || JPEG2000_COMPRESSIONS.has(compression) || predictor === 3 || (predictor === 2 && sizes[0] > 1);
       const littleEndian = hostOrder ? PLATFORM_LITTLE_ENDIAN : image.littleEndian;
@@ -1327,7 +1331,17 @@ function releaseTileRead(): void {
 
 const imageIds = new WeakMap<GeoTIFFImage, number>();
 let nextImageId = 1;
-const decoders = new WeakMap<GeoTIFFImage, Promise<BaseDecoder>>();
+
+function imageId(image: GeoTIFFImage): number {
+  let id = imageIds.get(image);
+  if (id === undefined) {
+    id = nextImageId++;
+    imageIds.set(image, id);
+  }
+  return id;
+}
+
+const decoders = new WeakMap<GeoTIFFImage, Promise<ImageDecoding>>();
 const tileCache = new Map<string, ArrayBufferLike>();
 const tilesDecoding = new Map<string, Promise<ArrayBufferLike>>();
 let tileCacheBytes = 0;
@@ -1346,35 +1360,126 @@ export function clearTileCache(): void {
   largeBlock = undefined;
 }
 
-function decoderFor(image: GeoTIFFImage): Promise<BaseDecoder> {
+/**
+ * How the blocks of an image are decoded, in a form that can be sent to another
+ * thread (a structured clone) to make the same decoder there: the compression,
+ * geotiff.js' decoder parameters, and the predictor to undo after decoding.
+ */
+export interface DecoderSpec {
+  compression: number;
+  parameters: Record<string, unknown>;
+  /** Undone by undoPredictor; otherwise `parameters.predictor` is left to geotiff.js. */
+  predictor?: { predictor: number; rowValues: number; samples: number; bytes: number; swap: boolean };
+}
+
+/** Decodes the blocks (tiles or strips) of an image. */
+export interface BlockDecoder {
+  /** Whether decodeScaled() reduces the size while decoding (JPEG, JPEG 2000). */
+  readonly scalable: boolean;
+  decode(buffer: ArrayBufferLike): Promise<ArrayBufferLike>;
+  /** Decodes at 1/`reduction` of the size (2, 4 or 8), when `scalable`. */
+  decodeScaled(buffer: ArrayBufferLike, reduction: number): Promise<ArrayBufferLike>;
+}
+
+/** The decoder of an image, and what makes the same one on a decoder thread. */
+interface ImageDecoding {
+  /** Names the image to decoder threads, which keep the decoders they made. */
+  key: string;
+  spec: DecoderSpec;
+  local: BlockDecoder;
+}
+
+async function decoderSpec(image: GeoTIFFImage): Promise<DecoderSpec> {
+  const compression = Number((await tagValue(image, Tag.Compression)) ?? 1);
+  const parameters = (await getDecoderParameters(compression, image.getFileDirectory())) as unknown as Record<string, unknown>;
+  for (const [name, value] of Object.entries(parameters)) {
+    // Arrays of a tag may view a larger buffer (a block of the file), which a structured clone would copy whole.
+    if (ArrayBuffer.isView(value) && !(value instanceof DataView)) parameters[name] = (value as Uint8Array).slice();
+  }
+  const bits = toArray(parameters.bitsPerSample);
+  const bytes = bits[0] / 8;
+  const predictor = Number(parameters.predictor);
+  // Predictors are undone here rather than by geotiff.js, which handles neither
+  // big-endian data nor 64-bit samples, and whose floating point predictor is slow.
+  if (
+    (predictor === 2 || predictor === 3) &&
+    bits.every((b) => b === bits[0]) &&
+    (predictor === 2 ? [1, 2, 4, 8] : [2, 4, 8]).includes(bytes)
+  ) {
+    const samples = parameters.planarConfiguration === 2 ? 1 : image.getSamplesPerPixel();
+    const swap = predictor === 2 && bytes > 1 && image.littleEndian !== PLATFORM_LITTLE_ENDIAN;
+    return { compression, parameters, predictor: { predictor, rowValues: Number(parameters.tileWidth) * samples, samples, bytes, swap } };
+  }
+  return { compression, parameters };
+}
+
+/** Makes the decoder that `spec` describes (as decoder threads do, from the spec they are sent). */
+export async function createBlockDecoder(spec: DecoderSpec): Promise<BlockDecoder> {
+  registerDecoders();
+  const { compression, parameters, predictor } = spec;
+  type Inner = BaseDecoder & { scalable?: boolean; decodeScaled?(buffer: ArrayBufferLike, reduction: number): Promise<ArrayBufferLike> };
+  const inner = (await getDecoder(compression, (predictor ? { ...parameters, predictor: 1 } : parameters) as never)) as Inner;
+  if (predictor) {
+    const decode = async (buffer: ArrayBufferLike) =>
+      undoPredictor(await inner.decode(buffer as ArrayBuffer), predictor.predictor, predictor.rowValues, predictor.samples, predictor.bytes, predictor.swap);
+    return { scalable: false, decode, decodeScaled: decode };
+  }
+  const scalable = Boolean(inner.scalable) && typeof inner.decodeScaled === 'function';
+  return {
+    scalable,
+    decode: (buffer) => inner.decode(buffer as ArrayBuffer),
+    decodeScaled: (buffer, reduction) => (scalable && reduction !== 1 ? inner.decodeScaled!(buffer, reduction) : inner.decode(buffer as ArrayBuffer)),
+  };
+}
+
+function decoderFor(image: GeoTIFFImage): Promise<ImageDecoding> {
   let decoder = decoders.get(image);
   if (!decoder) {
     decoder = (async () => {
-      const compression = Number((await tagValue(image, Tag.Compression)) ?? 1);
-      const parameters = await getDecoderParameters(compression, image.getFileDirectory());
-      const bits = toArray(parameters.bitsPerSample);
-      const bytes = bits[0] / 8;
-      const { predictor } = parameters;
-      // Predictors are undone here rather than by geotiff.js, which handles neither
-      // big-endian data nor 64-bit samples, and whose floating point predictor is slow.
-      if (
-        (predictor === 2 || predictor === 3) &&
-        bits.every((b) => b === bits[0]) &&
-        (predictor === 2 ? [1, 2, 4, 8] : [2, 4, 8]).includes(bytes)
-      ) {
-        const inner = (await getDecoder(compression, { ...parameters, predictor: 1 })) as BaseDecoder;
-        const samples = parameters.planarConfiguration === 2 ? 1 : image.getSamplesPerPixel();
-        const swap = predictor === 2 && bytes > 1 && image.littleEndian !== PLATFORM_LITTLE_ENDIAN;
-        return {
-          decode: async (buffer: ArrayBufferLike) =>
-            undoPredictor(await inner.decode(buffer), predictor, parameters.tileWidth * samples, samples, bytes, swap),
-        } as unknown as BaseDecoder;
-      }
-      return (await getDecoder(compression, parameters)) as BaseDecoder;
+      const spec = await decoderSpec(image);
+      return { key: String(imageId(image)), spec, local: await createBlockDecoder(spec) };
     })();
     decoders.set(image, decoder);
   }
   return decoder;
+}
+
+/** A block for a decoder thread. */
+export interface DecodeTask {
+  /** The image (see ImageDecoding), whose decoder `spec` makes. */
+  key: string;
+  spec: DecoderSpec;
+  /** The compressed block; copied to the thread, so that it can still be decoded here. */
+  buffer: ArrayBuffer;
+  reduction: number;
+  /** Urgency (lower first) among the blocks waiting for a thread. */
+  priority: () => number;
+}
+
+/** Decoder threads (see pool.ts). */
+export interface DecodeThreads {
+  /** Decodes a block on a thread, or with `here` (this thread's decoder) when none can take it. */
+  decode(task: DecodeTask, here: () => Promise<ArrayBufferLike>): Promise<ArrayBufferLike>;
+}
+
+let decodeThreads: DecodeThreads | undefined;
+
+/** Decodes blocks on these threads from now on; undefined: on this one. */
+export function setDecodeThreads(threads: DecodeThreads | undefined): void {
+  decodeThreads = threads;
+}
+
+/** Larger compressed blocks (huge strips) are decoded here: a copy for a thread would hold one twice. */
+const MAX_THREAD_BLOCK_BYTES = 128 * 1024 * 1024;
+
+/** Decodes a block of an image, on a decoder thread if there are any. */
+function decodeBlock(decoding: ImageDecoding, buffer: ArrayBufferLike, reduction: number, priority: () => number): Promise<ArrayBufferLike> {
+  const here = () => (reduction === 1 ? decoding.local.decode(buffer) : decoding.local.decodeScaled(buffer, reduction));
+  // Uncompressed blocks need no decoding; empty ones (never written) neither.
+  if (!decodeThreads || decoding.spec.compression === 1 || buffer.byteLength === 0 || buffer.byteLength > MAX_THREAD_BLOCK_BYTES) {
+    return here();
+  }
+  return decodeThreads.decode({ key: decoding.key, spec: decoding.spec, buffer: buffer as ArrayBuffer, reduction, priority }, here);
 }
 
 /**
@@ -1446,13 +1551,18 @@ function undoPredictor(block: ArrayBufferLike, predictor: number, rowValues: num
 }
 
 /** Decodes a tile of 64-bit integers, which geotiff.js' getTileOrStrip cannot unpack. */
-async function decodeWide(image: GeoTIFFImage, ty: number, data: ArrayBuffer, decoder: BaseDecoder): Promise<ArrayBufferLike> {
+async function decodeWide(
+  image: GeoTIFFImage,
+  ty: number,
+  data: ArrayBuffer,
+  decode: (buffer: ArrayBufferLike) => Promise<ArrayBufferLike>,
+): Promise<ArrayBufferLike> {
   if (data.byteLength === 0) {
     // Tiles that were never written (sparse files) read as zero.
     const pixelBytes = image.planarConfiguration === 2 ? 8 : 8 * image.getSamplesPerPixel();
     return new ArrayBuffer(image.getTileWidth() * image.getBlockHeight(ty) * pixelBytes);
   }
-  return decoder.decode(data);
+  return decode(data);
 }
 
 /**
@@ -1467,12 +1577,7 @@ async function readTile(
   reduction: number,
   priority: () => number = () => 0,
 ): Promise<ArrayBufferLike> {
-  let id = imageIds.get(image);
-  if (id === undefined) {
-    id = nextImageId++;
-    imageIds.set(image, id);
-  }
-  const key = `${id}/${tx}/${ty}/${sample}/${reduction}`;
+  const key = `${imageId(image)}/${tx}/${ty}/${sample}/${reduction}`;
   const cached = tileCache.get(key);
   if (cached) {
     tileCache.delete(key);
@@ -1490,14 +1595,16 @@ async function readTile(
     pending = (async () => {
       if (limited) await acquireTileRead(priority);
       try {
-        const decoder = await decoderFor(image);
+        const decoding = await decoderFor(image);
+        const decode = (buffer: ArrayBufferLike) => decodeBlock(decoding, buffer, reduction, priority);
         if (reduction !== 1) {
-          return (decoder as unknown as ScalableDecoder).decodeScaled(await readTileBytes(image, tx, ty, sample), reduction);
+          return decode(await readTileBytes(image, tx, ty, sample));
         }
         if (isWide(image)) {
-          return decodeWide(image, ty, await readTileBytes(image, tx, ty, sample), decoder);
+          return decodeWide(image, ty, await readTileBytes(image, tx, ty, sample), decode);
         }
-        return (await image.getTileOrStrip(tx, ty, sample, decoder)).data;
+        // geotiff.js reads the block, and unpacks samples of unusual sizes (e.g. 12 bits) once decoded.
+        return (await image.getTileOrStrip(tx, ty, sample, { decode } as never)).data;
       } finally {
         if (limited) releaseTileRead();
       }
@@ -1536,19 +1643,12 @@ async function readTileBytes(image: GeoTIFFImage, tx: number, ty: number, sample
   return (await source.fetch([{ offset, length }]))[0];
 }
 
-/** A decoder that can decode tiles at reduced size (JPEG, JPEG 2000). */
-interface ScalableDecoder {
-  readonly scalable: boolean;
-  decodeScaled(buffer: ArrayBufferLike, reduction: number): Promise<ArrayBufferLike>;
-}
-
 /**
  * How much smaller than full size tiles of `image` can be decoded when each
  * output pixel spans `step` source pixels: 1, 2, 4 or 8.
  */
 async function tileReduction(image: GeoTIFFImage, step: number): Promise<number> {
-  const decoder = (await decoderFor(image)) as unknown as Partial<ScalableDecoder>;
-  if (!(decoder.scalable && typeof decoder.decodeScaled === 'function' && image.isTiled)) {
+  if (!((await decoderFor(image)).local.scalable && image.isTiled)) {
     return 1;
   }
   const tw = image.getTileWidth();
@@ -1752,6 +1852,17 @@ export async function readRegion(
   // Blocks in row order. A batch may span rows of blocks: a strip image has a
   // single block per row, and reading them one row at a time would be slow.
   const blocks = tileRows.flatMap((ty) => tileCols.map((tx) => [tx, ty] as const));
+  const startBatch = (i: number) => {
+    const batch = blocks.slice(i, i + batchSize);
+    const decoded = batch.map(([tx, ty]) =>
+      planar === 1
+        ? readTile(image, tx, ty, 0, reduction, options.priority).then((buffer) => [buffer])
+        : Promise.all(samples.map((sample) => readTile(image, tx, ty, sample, reduction, options.priority))),
+    );
+    decoded.forEach((p) => p.catch(() => undefined)); // failures surface where awaited, below
+    return { batch, decoded };
+  };
+  let next: ReturnType<typeof startBatch> | undefined;
   let done = 0;
   let rowsReported = 0;
   for (let i = 0; i < blocks.length; i += batchSize) {
@@ -1760,14 +1871,10 @@ export async function readRegion(
       throw new CancelledError();
     }
     // Decoded together, used in order: sums of float values (averages over tile
-    // edges) then do not depend on which decode finishes first.
-    const batch = blocks.slice(i, i + batchSize);
-    const decoded = batch.map(([tx, ty]) =>
-      planar === 1
-        ? readTile(image, tx, ty, 0, reduction, options.priority).then((buffer) => [buffer])
-        : Promise.all(samples.map((sample) => readTile(image, tx, ty, sample, reduction, options.priority))),
-    );
-    decoded.forEach((p) => p.catch(() => undefined)); // failures surface where awaited, below
+    // edges) then do not depend on which decode finishes first. The next batch
+    // is read and decoded meanwhile.
+    const { batch, decoded } = next ?? startBatch(i);
+    next = i + batchSize < blocks.length ? startBatch(i + batchSize) : undefined;
     for (let k = 0; k < batch.length; k++) {
       processTile(batch[k][0], batch[k][1], await decoded[k]);
       options.onProgress?.(++done, total);

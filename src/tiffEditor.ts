@@ -133,6 +133,7 @@ function readSettings(): ViewerSettings {
   return {
     defaultContrast: contrast === 'percentile' || contrast === 'full' ? contrast : 'minmax',
     defaultColormap: isColormap(colormap) ? colormap : 'grey',
+    parallelDecoding: config.get<boolean>('parallelDecoding') !== false,
   };
 }
 

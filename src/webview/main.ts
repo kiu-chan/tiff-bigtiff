@@ -144,7 +144,7 @@ let info: FileInfo | undefined;
 /** Rough compressed size of one pixel, to estimate how much a view needs to read. */
 let bytesPerPixel = 1;
 let pageIndex = 0;
-let settings: ViewerSettings = { defaultContrast: 'minmax', defaultColormap: 'grey' };
+let settings: ViewerSettings = { defaultContrast: 'minmax', defaultColormap: 'grey', parallelDecoding: true };
 /** Identifies this editor to the extension's commands (see data-vscode-context). */
 let panelId = '';
 
@@ -221,11 +221,34 @@ function notify(message: string): void {
 // Worker lifecycle
 // ---------------------------------------------------------------------------
 
-async function createWorker(): Promise<Worker> {
+/** Most decoder threads a viewer uses: more add little, as reading the file and resampling take their time too. */
+const MAX_DECODER_THREADS = 4;
+
+/** Decoder threads for the worker, if the settings allow: one per core but the worker's own, up to MAX_DECODER_THREADS. */
+function decoderThreads(): number {
+  return settings.parallelDecoding ? Math.max(0, Math.min(MAX_DECODER_THREADS, (navigator.hardwareConcurrency || 1) - 1)) : 0;
+}
+
+/** The worker's script, fetched once: the worker and its decoder threads run it. */
+let workerScript: Promise<Blob> | undefined;
+
+function loadWorkerScript(): Promise<Blob> {
+  if (!workerScript) {
+    const pending = (async () => {
+      const response = await fetch(window.TIFF_WORKER_URL);
+      return new Blob([await response.text()], { type: 'text/javascript' });
+    })();
+    pending.catch(() => {
+      if (workerScript === pending) workerScript = undefined;
+    });
+    workerScript = pending;
+  }
+  return workerScript;
+}
+
+function createWorker(script: Blob): Worker {
   // Webview resources are cross-origin for Worker(), so start it from a blob URL.
-  const response = await fetch(window.TIFF_WORKER_URL);
-  const code = await response.text();
-  const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+  const url = URL.createObjectURL(script);
   const w = new Worker(url);
   URL.revokeObjectURL(url);
   w.onmessage = (event: MessageEvent<WorkerToMain>) => {
@@ -260,8 +283,10 @@ async function start(fileSize: number): Promise<void> {
     return;
   }
   let created: Worker;
+  let script: Blob;
   try {
-    created = await createWorker();
+    script = await loadWorkerScript();
+    created = createWorker(script);
   } catch (error) {
     if (started === starts) showMessage(`Could not start the decoder: ${String(error)}`);
     return;
@@ -272,7 +297,7 @@ async function start(fileSize: number): Promise<void> {
     return;
   }
   worker = created;
-  postToWorker({ type: 'open', fileSize });
+  postToWorker({ type: 'open', fileSize, script, threads: decoderThreads() });
 }
 
 function clearTiles(): void {
@@ -1881,7 +1906,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebview>) => {
   switch (message.type) {
     case 'init':
       fileName = message.fileName;
-      settings = message.settings;
+      settings = { ...message.settings };
       panelId = message.panelId;
       void start(message.fileSize);
       break;
@@ -1913,10 +1938,17 @@ window.addEventListener('message', (event: MessageEvent<HostToWebview>) => {
     case 'visibility':
       setVisible(message.visible);
       break;
-    case 'settings':
-      settings = message.settings;
-      if (currentPage()) displayChanged();
+    case 'settings': {
+      const old = settings;
+      settings = { ...message.settings };
+      if (settings.parallelDecoding !== old.parallelDecoding) {
+        postToWorker({ type: 'threads', count: decoderThreads() });
+      }
+      if (currentPage() && (settings.defaultContrast !== old.defaultContrast || settings.defaultColormap !== old.defaultColormap)) {
+        displayChanged();
+      }
       break;
+    }
     case 'command':
       void runCommand(message.command);
       break;

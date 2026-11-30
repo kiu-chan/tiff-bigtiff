@@ -11,7 +11,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 - **Classic TIFF and BigTIFF** (64-bit offsets), little- and big-endian.
 - **Huge images**: the image is shown as tiles, like a map. Only the tiles in view are read, at the level of detail the zoom needs: a rough overview first, then sharper tiles as they arrive. Multi-gigabyte files are never loaded whole, not even uncompressed images stored as a single strip (as tifffile and ImageJ write them), and tiles already shown are kept for panning and zooming back.
 - **Large images without overviews** (e.g. a DEM written without pyramid levels) are read once into an overview, which every zoomed-out view and the contrast statistics come from. **Gigapixel images without overviews** (e.g. whole-slide scans): the overview appears within about a second, zooming into any area shows it at full resolution almost immediately, and the zoomed-out view sharpens progressively, starting from the centre.
-- **Fast decoding**: JPEG tiles are decoded by the browser's native decoder, in parallel, and at 1/2, 1/4 or 1/8 size when that is all the zoom needs; JPEG 2000 tiles at reduced size too. Deflate is inflated by the browser's zlib, and LZW and predictors by decoders of this extension, many times faster than the JavaScript ones of geotiff.js.
+- **Fast decoding**: compressed tiles are decoded on several processor cores at once (up to four). JPEG tiles are decoded by the browser's native decoder, in parallel, and at 1/2, 1/4 or 1/8 size when that is all the zoom needs; JPEG 2000 tiles at reduced size too. Deflate is inflated by the browser's zlib, and LZW and predictors by decoders of this extension, many times faster than the JavaScript ones of geotiff.js.
 - **Pyramids / overviews**, as reduced-resolution images (e.g. Cloud Optimized GeoTIFF), in SubIFDs (e.g. OME-TIFF), or as the levels of an Aperio slide (SVS): the smallest level that is sharp enough is used automatically. A slide's thumbnail, label and macro images are pages of their own.
 - **Multi-page** files: switch pages from the toolbar or with <kbd>PageUp</kbd> / <kbd>PageDown</kbd>.
 - **Compression**: none, LZW, Deflate, JPEG, JPEG 2000 (including Aperio's), PackBits, Zstandard, WebP, LERC, and CCITT fax (modified Huffman RLE, Group 3, Group 4).
@@ -51,6 +51,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 | --- | --- | --- |
 | `tiffBigtiff.defaultContrast` | `minmax` | Contrast stretch of images with more than 8 bits per sample, signed integers or floating point: `minmax`, `percentile` (2%–98%) or `full` (the range of the data type). |
 | `tiffBigtiff.defaultColormap` | `grey` | Colour map of single-band images of that kind. |
+| `tiffBigtiff.parallelDecoding` | `true` | Decode compressed tiles on several processor cores at once (up to four, besides the viewer's own thread). Turn it off to leave the other cores to other work. Applies to open viewers at once. |
 
 Pictures with 8 bits per sample or fewer are shown as they are, in grey, until you choose otherwise in the viewer.
 
@@ -92,6 +93,7 @@ Set the version in `package.json` and write its section in `CHANGELOG.md`, then 
 - `src/webview/main.ts`: the viewer UI: canvas, zoom/pan, the display tile pyramid, info panel.
 - `src/webview/worker.ts`: a Web Worker that parses and decodes the TIFF with [geotiff.js](https://github.com/geotiffjs/geotiff.js), using a block-cached byte-range source (`messageSource.ts`).
 - `src/webview/tiff.ts`: page/pyramid discovery, chunked region reading with box-filter or nearest-neighbour downsampling, statistics, colour conversion, and georeferencing.
+- `src/webview/pool.ts`: decoder threads: workers that the worker starts from its own script, which decode compressed tiles on other cores while it reads the file and resamples.
 - `src/shared/display.ts`, `colormaps.ts`, `geo.ts`: what a page looks like with a choice of bands, contrast and colour map; colour maps; map coordinates.
 - `src/webview/ccitt.ts`: CCITT T.4 / T.6 fax decoder.
 - `src/webview/jpeg.ts`: JPEG tile decoding with the browser's native decoder, optionally at reduced size (geotiff.js' decoder as fallback).

@@ -37,6 +37,8 @@ const { colormapLut } = await import(`data:text/javascript;base64,${Buffer.from(
 const server = await startServer();
 const base = `http://127.0.0.1:${server.address().port}`;
 const browser = await launch(chrome);
+// Four cores, wherever the tests run: the viewer decodes on three threads besides its worker.
+await browser.send('Emulation.setHardwareConcurrencyOverride', { hardwareConcurrency: 4 });
 const fixture = (name) => join(fixtures, name);
 
 /** The viewer shows the page and has nothing left to load. */
@@ -108,6 +110,22 @@ const choose = (id, value) =>
 
 const text = (id) => browser.evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
 const isHidden = (id) => browser.evaluate(`document.getElementById(${JSON.stringify(id)}).hidden`);
+
+/** A digest of the canvas pixels. */
+const canvasDigest = () =>
+  browser.evaluate(`(() => {
+    const c = document.getElementById('canvas');
+    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    let h = 2166136261;
+    for (let i = 0; i < d.length; i++) h = Math.imul(h ^ d[i], 16777619);
+    return h >>> 0;
+  })()`);
+
+/** Waits for the page to have `count` workers (its decoder, and decoder threads); returns how many it has. */
+async function workersBecome(count) {
+  for (let i = 0; i < 100 && browser.workers() !== count; i++) await new Promise((r) => setTimeout(r, 50));
+  return browser.workers();
+}
 
 /** "x 40, y 32" -> [40, 32] */
 const position = (pos) => pos.match(/\d+/g).map(Number);
@@ -336,6 +354,63 @@ await test('the readout names the pixel drawn under the pointer, in any window a
   } finally {
     await browser.send('Emulation.setDeviceMetricsOverride', { width: 1000, height: 650, deviceScaleFactor: 1, mobile: false });
   }
+  assertNoLogs();
+});
+
+await test('compressed tiles are decoded on several threads, the same as on one', async () => {
+  for (const name of [
+    'rgb8_tiled_lzw_pred.tif',
+    'overview_f32.tif',
+    'float32_nan_zstd_pred.tif',
+    'lerc_f32.tif',
+    'bilevel_g4.tif',
+    'ycbcr_jpeg_tiled.tif',
+    'webp_rgb.tif',
+    'jpeg2000_rgb.tif',
+    'aperio_33003.tif',
+  ]) {
+    const shown = [];
+    for (const parallelDecoding of [true, false]) {
+      await open(name, `&settings=${encodeURIComponent(JSON.stringify({ parallelDecoding }))}`);
+      await stable();
+      assert.equal(await message(), '', name);
+      assert.equal(await workersBecome(parallelDecoding ? 4 : 1), parallelDecoding ? 4 : 1, `${name}: the decoder, and its threads if on`);
+      shown.push(await canvasDigest());
+    }
+    assert.equal(shown[0], shown[1], `${name} looks different when decoded on several threads`);
+  }
+  assertNoLogs();
+});
+
+await test('decoding on several cores can be turned off and on while a file is open', async () => {
+  const key = (key) => browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true }))`);
+  await open('aperio_slide.svs');
+  await stable();
+  assert.equal(await workersBecome(4), 4, 'three threads');
+  // Once the canvas has been read back a few times, Chrome draws it otherwise (a step
+  // apart at some edges): read here, before the images compared are drawn.
+  await canvasDigest();
+  await canvasDigest();
+  await browser.evaluate('window.__host.setSettings({ parallelDecoding: false })');
+  assert.equal(await workersBecome(1), 1, 'the threads stop at once');
+  // The file changes: the page is read again, by the worker alone.
+  await browser.evaluate('window.__host.reload()');
+  await stable();
+  assert.equal(await workersBecome(1), 1, 'no threads while off');
+  const image = await canvasDigest();
+  // On again: the next page to decode starts threads.
+  await browser.evaluate('window.__host.setSettings({ parallelDecoding: true })');
+  await key(']');
+  await stable();
+  assert.equal(await workersBecome(4), 4, 'threads again');
+  await key('[');
+  await stable();
+  assert.equal(await canvasDigest(), image, 'the first page again');
+  // Reloaded again: the new worker decodes on threads of its own, and the old one's are gone.
+  await browser.evaluate('window.__host.reload()');
+  await stable();
+  assert.equal(await workersBecome(4), 4, 'after a reload');
+  assert.equal(await canvasDigest(), image, 'decoded on threads, the same as by the worker alone');
   assertNoLogs();
 });
 

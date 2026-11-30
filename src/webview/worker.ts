@@ -2,6 +2,7 @@ import { effectiveTone, isAdjustable, viewRanges } from '../shared/display';
 import type { ByteRange, DisplaySpec, MainToWorker, TileSpec, ViewStats, WorkerToMain } from '../shared/protocol';
 import { setJpeg2000Wasm } from './jpeg2000';
 import { MessageSource } from './messageSource';
+import { DecodePool, isDecoderThread, serveDecoding } from './pool';
 import {
   addStats,
   CancelledError,
@@ -16,6 +17,7 @@ import {
   readOverview,
   readPixel,
   readRegion,
+  setDecodeThreads,
   toRGBA,
   viewOf,
   viewStats,
@@ -57,14 +59,38 @@ let opened: Promise<OpenedTiff> | undefined;
 
 /** Waiting for the JPEG 2000 decoder's WebAssembly, which the page fetches. */
 let wasmWaiters: { resolve: (data: ArrayBuffer) => void; reject: (error: Error) => void }[] = [];
+let wasm: Promise<ArrayBuffer> | undefined;
 
-function requestWasm(): Promise<ArrayBuffer> {
-  return new Promise((resolve, reject) => {
-    wasmWaiters.push({ resolve, reject });
-    if (wasmWaiters.length === 1) {
-      post({ type: 'wasm' });
-    }
-  });
+/** The JPEG 2000 decoder's WebAssembly, asked of the page once (and again if that failed), for this worker and its threads. */
+function jpeg2000Wasm(): Promise<ArrayBuffer> {
+  if (!wasm) {
+    const pending = new Promise<ArrayBuffer>((resolve, reject) => {
+      wasmWaiters.push({ resolve, reject });
+      if (wasmWaiters.length === 1) {
+        post({ type: 'wasm' });
+      }
+    });
+    pending.catch(() => {
+      if (wasm === pending) wasm = undefined;
+    });
+    wasm = pending;
+  }
+  return wasm;
+}
+
+/** Decoder threads (see pool.ts), while decoding on several cores is on. */
+let pool: DecodePool | undefined;
+/** This worker's script, which its decoder threads run. */
+let script: Blob | undefined;
+
+/** Decodes on `count` threads besides this one from now on (none: on this one alone). */
+function setThreads(count: number): void {
+  if ((pool?.size ?? 0) === count) {
+    return;
+  }
+  pool?.close();
+  pool = count > 0 && script ? new DecodePool(script, count, jpeg2000Wasm) : undefined;
+  setDecodeThreads(pool);
 }
 
 type TilesMessage = Extract<MainToWorker, { type: 'tiles' }>;
@@ -146,6 +172,7 @@ function trim(): void {
   clearTileCache();
   dropOverview();
   source?.clearCache();
+  pool?.trim();
 }
 
 function setWanted(message: TilesMessage): void {
@@ -541,11 +568,12 @@ async function handleStats(message: Extract<MainToWorker, { type: 'stats' }>): P
 
 // ---------------------------------------------------------------------------
 
-scope.onmessage = (event) => {
-  const message = event.data;
+function onMessage(message: MainToWorker): void {
   switch (message.type) {
     case 'open': {
-      setJpeg2000Wasm(requestWasm);
+      setJpeg2000Wasm(jpeg2000Wasm);
+      script = message.script;
+      setThreads(message.threads);
       source = new MessageSource(message.fileSize, requestBytes);
       opened = openTiff(source);
       opened.then(
@@ -580,8 +608,17 @@ scope.onmessage = (event) => {
     case 'stats':
       void handleStats(message);
       break;
+    case 'threads':
+      setThreads(message.count);
+      break;
     case 'trim':
       trim();
       break;
   }
-};
+}
+
+if (isDecoderThread()) {
+  serveDecoding();
+} else {
+  scope.onmessage = (event) => onMessage(event.data);
+}

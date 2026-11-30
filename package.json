@@ -206,6 +206,11 @@
           ],
           "default": "grey",
           "markdownDescription": "Colour map of single-band images with more than 8 bits per sample, signed integers or floating point, until another is chosen in the viewer."
+        },
+        "tiffBigtiff.parallelDecoding": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Decode compressed tiles on several processor cores at once (up to four, besides the viewer's own), which shows large images much sooner. Turn it off to leave the other cores to other work: the viewer then decodes on one background thread. Applies to open viewers at once."
         }
       }
     }

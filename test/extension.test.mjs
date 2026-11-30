@@ -183,7 +183,8 @@ for (const [bundle, node] of [
 ]) {
   console.log(node ? 'Desktop (dist/extension.js)' : 'VS Code for the Web (dist/web/extension.js)');
   const files = new Map([[fixture, new Uint8Array(fileBytes)]]);
-  const { vscode, log } = fakeVscode({ files, settings: { defaultColormap: 'viridis', defaultContrast: 'nonsense' } });
+  const settings = { defaultColormap: 'viridis', defaultContrast: 'nonsense' };
+  const { vscode, log } = fakeVscode({ files, settings });
   const extension = load(bundle, vscode, { node });
   extension.activate({ extensionUri: Uri.file('/ext'), subscriptions: [] });
   const { provider, viewType, options } = log.providers[0];
@@ -207,7 +208,7 @@ for (const [bundle, node] of [
       type: 'init',
       fileName: 'geo_utm.tif',
       fileSize: fileBytes.length,
-      settings: { defaultContrast: 'minmax', defaultColormap: 'viridis' },
+      settings: { defaultContrast: 'minmax', defaultColormap: 'viridis', parallelDecoding: true },
       panelId: '1',
     });
   });
@@ -252,8 +253,12 @@ for (const [bundle, node] of [
 
   await test('sends changed settings', async () => {
     panel.posted.length = 0;
+    settings.parallelDecoding = false;
     log.configListeners[0]({ affectsConfiguration: (section) => section === 'tiffBigtiff' });
-    assert.deepEqual(plain(panel.posted), [{ type: 'settings', settings: { defaultContrast: 'minmax', defaultColormap: 'viridis' } }]);
+    assert.deepEqual(plain(panel.posted), [
+      { type: 'settings', settings: { defaultContrast: 'minmax', defaultColormap: 'viridis', parallelDecoding: false } },
+    ]);
+    delete settings.parallelDecoding;
   });
   document.dispose();
 }

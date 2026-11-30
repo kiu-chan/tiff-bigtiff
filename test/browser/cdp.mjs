@@ -62,6 +62,8 @@ export async function launch(binary, { width = 1000, height = 650 } = {}) {
   const pending = new Map();
   /** Errors and warnings from the page and its workers. */
   const logs = [];
+  /** Workers of the page (the decoder, and its decoder threads), by session. */
+  const workers = new Map();
   const send = (method, params = {}, sessionId) =>
     new Promise((resolve, reject) => {
       const id = nextId++;
@@ -76,7 +78,13 @@ export async function launch(binary, { width = 1000, height = 650 } = {}) {
       if (msg.error) reject(new Error(JSON.stringify(msg.error)));
       else resolve(msg.result);
     } else if (msg.method === 'Target.attachedToTarget') {
-      void send('Runtime.enable', {}, msg.params.sessionId);
+      const { sessionId, targetInfo } = msg.params;
+      if (targetInfo.type === 'worker') workers.set(sessionId, targetInfo);
+      void send('Runtime.enable', {}, sessionId);
+      // And to the workers that workers start (decoder threads).
+      void send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId).catch(() => undefined);
+    } else if (msg.method === 'Target.detachedFromTarget') {
+      workers.delete(msg.params.sessionId);
     } else if (msg.method === 'Runtime.exceptionThrown') {
       const details = msg.params.exceptionDetails;
       logs.push(`exception: ${details.exception?.description ?? details.text}`);
@@ -110,6 +118,8 @@ export async function launch(binary, { width = 1000, height = 650 } = {}) {
   };
   return {
     logs,
+    /** How many workers the page has now. */
+    workers: () => workers.size,
     /** Sends a DevTools Protocol command to the page. */
     send: (method, params) => send(method, params),
     evaluate,

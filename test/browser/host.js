@@ -6,7 +6,7 @@
   let path = document.body.dataset.file;
   const fileName = document.body.dataset.name;
   const stateKey = `state:${path}`;
-  const settings = { defaultContrast: 'minmax', defaultColormap: 'grey', ...JSON.parse(document.body.dataset.settings || '{}') };
+  const settings = { defaultContrast: 'minmax', defaultColormap: 'grey', parallelDecoding: true, ...JSON.parse(document.body.dataset.settings || '{}') };
   const h = (window.__host = { requests: 0, session: 0, perSession: 0, hold: null, held: [], messages: [] });
   if (document.body.dataset.hold) h.hold = (e) => e.session === 0;
   const dispatch = (data) => window.dispatchEvent(new MessageEvent('message', { data }));

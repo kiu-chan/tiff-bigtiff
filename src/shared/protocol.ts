@@ -40,6 +40,8 @@ export interface ViewerSettings {
   defaultContrast: 'minmax' | 'percentile' | 'full';
   /** Colour map of single-band images of the same kind. */
   defaultColormap: ColormapName;
+  /** Whether tiles are decoded on several processor cores at once. */
+  parallelDecoding: boolean;
 }
 
 /** Commands of the editor's context menu and command palette, run by the webview. */
@@ -187,7 +189,13 @@ export interface ViewStats {
 }
 
 export type MainToWorker =
-  | { type: 'open'; fileSize: number }
+  /**
+   * `script` is the worker's own script, which its decoder threads run; `threads`
+   * is how many to use (0: decode on the worker alone).
+   */
+  | { type: 'open'; fileSize: number; script: Blob; threads: number }
+  /** Decoding on several cores was turned on or off: the decoder threads to use from now on. */
+  | { type: 'threads'; count: number }
   | { type: 'readResult'; id: number; data: ArrayBuffer[] }
   /** The JPEG 2000 decoder's WebAssembly, or why it could not be loaded. */
   | { type: 'wasm'; data: ArrayBuffer | null; message?: string }

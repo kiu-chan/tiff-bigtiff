@@ -5,7 +5,7 @@
 //
 // Set DUMP_PNG=1 to also write the rendered previews to test/out/ for inspection.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -30,6 +30,7 @@ await esbuild.build({
       `export * from './src/shared/geo.ts';`,
       `export * from './src/shared/colormaps.ts';`,
       `export { setJpeg2000Wasm, readJpeg2000Header, Jpeg2000Decoder } from './src/webview/jpeg2000.ts';`,
+      `export { DecodePool } from './src/webview/pool.ts';`,
     ].join('\n'),
     resolveDir: root,
     loader: 'ts',
@@ -863,6 +864,160 @@ await test('pages with small pyramid levels need no overview', () =>
     assert.equal(lib.overviewSize(tiff.pages[0]), undefined);
   }),
 );
+
+console.log('Decoder threads');
+
+/**
+ * Reads each page of a fixture as the viewer can: a view of the whole page
+ * (downsampled, from a pyramid level, or decoded at reduced size), its top left
+ * corner at full size, and a pixel. Errors are part of the result.
+ */
+async function readAll(name) {
+  const tiff = await openFixture(name);
+  const out = [];
+  try {
+    for (const page of tiff.pages) {
+      if (page.info.unsupported) continue;
+      const { width, height } = page.info;
+      const scale = Math.min(1, 160 / Math.max(width, height));
+      const views = [[[0, 0, width, height], Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))]];
+      if (scale < 1) views.push([[0, 0, Math.min(width, 64), Math.min(height, 64)], Math.min(width, 64), Math.min(height, 64)]);
+      for (const [window, ow, oh] of views) {
+        try {
+          const { image, window: levelWindow } = lib.chooseLevel(page, window, ow);
+          const region = await lib.readRegion(page, image, levelWindow, ow, oh);
+          out.push(...region.data.map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength).toString('base64')));
+        } catch (error) {
+          out.push(`error: ${error.message}`);
+        }
+      }
+      out.push(JSON.stringify(await lib.readPixel(page, width >> 1, height >> 1).catch((error) => `error: ${error.message}`)));
+    }
+  } finally {
+    await tiff.close();
+  }
+  return out;
+}
+
+await test('every compression decodes the same from what a thread is sent', async () => {
+  const sent = new Set();
+  // A stand-in for the decoder threads (pool.ts): each block is decoded with a
+  // decoder made from a copy of what a thread is sent, never with `here`.
+  const threads = {
+    async decode(task) {
+      const { spec, buffer, reduction } = structuredClone({ spec: task.spec, buffer: task.buffer, reduction: task.reduction });
+      sent.add(spec.compression);
+      const decoder = await lib.createBlockDecoder(spec);
+      return reduction === 1 ? decoder.decode(buffer) : decoder.decodeScaled(buffer, reduction);
+    },
+  };
+  try {
+    for (const name of readdirSync(fixtures).filter((n) => /\.(tif|svs)$/.test(n))) {
+      // Each way on the file opened afresh: no block comes from the other's caches.
+      lib.setDecodeThreads(undefined);
+      const here = await readAll(name);
+      lib.setDecodeThreads(threads);
+      const elsewhere = await readAll(name);
+      assert.ok(here.length > 0, `${name}: nothing read`);
+      assert.deepEqual(elsewhere, here, `${name} decodes differently on a thread`);
+    }
+  } finally {
+    lib.setDecodeThreads(undefined);
+  }
+  // Uncompressed blocks stay: there is nothing to decode. (WebP needs a browser: see the browser tests.)
+  assert.deepEqual([...sent].sort((a, b) => a - b), [2, 3, 4, 5, 7, 8, 32773, 32946, 33003, 33005, 34712, 34887, 50000]);
+});
+
+/**
+ * Stand-ins for decoder threads in Node, which DecodePool starts as workers:
+ * each decodes what it is sent (a structured clone) as a thread does. They
+ * start after `readyAfter` ms (or at once), and fail (an error event, as a
+ * crash) once they have had `failAfter` blocks.
+ */
+function fakeThreads({ failAfter = Infinity, readyAfter = 0 } = {}) {
+  const started = [];
+  class FakeThread {
+    constructor(url, options) {
+      assert.equal(options.name, 'tiff-decoder');
+      this.blocks = 0;
+      this.terminated = false;
+      started.push(this);
+      if (readyAfter) setTimeout(() => this.reply({ type: 'ready' }), readyAfter);
+      else queueMicrotask(() => this.reply({ type: 'ready' }));
+    }
+    reply(data) {
+      if (!this.terminated) this.onmessage?.({ data });
+    }
+    postMessage(message) {
+      const { type, id, spec, buffer, reduction } = structuredClone(message);
+      if (type !== 'decode') return;
+      if (++this.blocks > failAfter) {
+        setTimeout(() => this.terminated || this.onerror?.({ preventDefault() {} }), 1);
+        return;
+      }
+      (async () => {
+        try {
+          const decoder = await lib.createBlockDecoder(spec);
+          this.reply({ type: 'decoded', id, data: await (reduction === 1 ? decoder.decode(buffer) : decoder.decodeScaled(buffer, reduction)) });
+        } catch (error) {
+          this.reply({ type: 'failed', id, message: error.message });
+        }
+      })();
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+  return { FakeThread, started };
+}
+
+/** Reads a fixture with blocks decoded by a DecodePool of `size` threads made by `Thread`. */
+async function readWithPool(name, Thread, size) {
+  const saved = globalThis.Worker;
+  globalThis.Worker = Thread;
+  const pool = new lib.DecodePool(new Blob(['']), size, async () => new ArrayBuffer(0));
+  lib.setDecodeThreads(pool);
+  try {
+    return await readAll(name);
+  } finally {
+    lib.setDecodeThreads(undefined);
+    pool.close();
+    globalThis.Worker = saved;
+  }
+}
+
+await test('blocks go to the decoder threads, and come back the same', async () => {
+  for (const name of ['rgb8_tiled_lzw_pred.tif', 'jpeg2000_rgb.tif', 'overview_f32.tif']) {
+    const { FakeThread, started } = fakeThreads();
+    assert.deepEqual(await readWithPool(name, FakeThread, 3), await readAll(name), name);
+    assert.equal(started.length, 3, `${name}: threads started`);
+    const blocks = started.map((t) => t.blocks);
+    assert.ok(name === 'overview_f32.tif' ? blocks.every((n) => n > 0) : blocks.some((n) => n > 0), `${name}: blocks per thread ${blocks}`);
+  }
+  // Threads that take a while to start: blocks are decoded here meanwhile.
+  const { FakeThread } = fakeThreads({ readyAfter: 20 });
+  assert.deepEqual(await readWithPool('overview_f32.tif', FakeThread, 2), await readAll('overview_f32.tif'), 'slow to start');
+});
+
+await test('blocks of a thread that fails go to the others, or are decoded here', async () => {
+  for (const failAfter of [0, 1, 3]) {
+    const { FakeThread, started } = fakeThreads({ failAfter });
+    assert.deepEqual(await readWithPool('overview_f32.tif', FakeThread, 2), await readAll('overview_f32.tif'), `failing after ${failAfter}`);
+    assert.ok(started.length >= 2, 'threads started');
+  }
+});
+
+await test('where workers cannot start workers, blocks are decoded here', async () => {
+  const before = await readAll('rgb8_tiled_lzw_pred.tif');
+  const pool = new lib.DecodePool(new Blob(['']), 2, async () => new ArrayBuffer(0));
+  lib.setDecodeThreads(pool);
+  try {
+    assert.deepEqual(await readAll('rgb8_tiled_lzw_pred.tif'), before);
+  } finally {
+    lib.setDecodeThreads(undefined);
+    pool.close();
+  }
+});
 
 console.log(failures ? `\n${failures} test(s) failed` : '\nAll tests passed');
 process.exit(failures ? 1 : 0);
