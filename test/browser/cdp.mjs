@@ -127,7 +127,12 @@ export async function launch(binary, { width = 1000, height = 650 } = {}) {
       ws.close();
       chrome.kill();
       await exited;
-      rmSync(profile, { recursive: true, force: true });
+      // Chrome's helper processes can still be writing to the profile for a moment.
+      try {
+        rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch (error) {
+        console.warn(`Could not remove ${profile}: ${error.message}`);
+      }
     },
   };
 }

@@ -135,24 +135,28 @@ async function test(name, fn) {
     console.log(`  ✓ ${name}`);
   } catch (error) {
     failures++;
-    console.log(`  ✗ ${name}\n    ${String(error.stack ?? error).split('\n').slice(0, 3).join('\n    ')}`);
+    // An assertion's whole message (a deep-equal diff spans many lines), or the start of the stack.
+    const detail = error instanceof assert.AssertionError ? error.message.split('\n').slice(0, 40) : String(error.stack ?? error).split('\n').slice(0, 3);
+    console.log(`  ✗ ${name}\n    ${detail.join('\n    ')}`);
   }
 }
 
 console.log('Formats (value at the centre)');
+// Expected values: where they are the same around the centre, or as a function of the pixel read.
+const f32e = (x, y) => [x * 0.5 + y * 0.25];
 for (const [name, expected, tolerance = 0] of [
   // Decoded by the browser: native JPEG (strips; tiles, reduced size when zoomed out), WebP.
   ['ycbcr_jpeg.tif', [255, 0, 0], 4],
   ['ycbcr_jpeg_tiled.tif', [127.5, 127.5, 128], 6],
   ['webp_rgb.tif', [255, 0, 0], 12],
   // WebAssembly decoders, which the content security policy must allow.
-  ['lerc_f32.tif', [28]],
-  ['float32_nan_zstd_pred.tif', [Math.fround(Math.fround(Math.sin(200 / 30)) * Math.fround(Math.cos(150 / 25)))], 1e-5],
-  ['gray12_be.tif', [2073]],
+  ['lerc_f32.tif', f32e],
+  ['float32_nan_zstd_pred.tif', (x, y) => [Math.fround(Math.fround(Math.sin(x / 30)) * Math.fround(Math.cos(y / 25)))], 1e-5],
+  ['gray12_be.tif', (x) => [Math.floor((x * 4095) / 79)]],
   ['pyramid_bigtiff.tif', [0, 0, 0]],
   ['subifd_pyramid.tif', [0]],
   ['uncompressed_u16.tif', [44800]],
-  ['nodata_f32_short.tif', [28]],
+  ['nodata_f32_short.tif', f32e],
   // JPEG 2000: OpenJPEG's WebAssembly, fetched by the worker.
   ['jpeg2000_rgb.tif', [255, 0, 0]],
   ['aperio_33003.tif', [255, 0, 0], 1],
@@ -162,7 +166,8 @@ for (const [name, expected, tolerance = 0] of [
     await stable();
     assert.equal(await message(), '');
     assert.ok((await drawn()) > 0, 'nothing drawn');
-    assertClose((await readout()).values, expected, tolerance, 'readout');
+    const { pos, values } = await readout();
+    assertClose(values, typeof expected === 'function' ? expected(...position(pos)) : expected, tolerance, `readout at ${pos}`);
     assertNoLogs();
   });
 }
@@ -272,6 +277,65 @@ await test('the bands, colour map, range and histogram are restored', async () =
   assert.equal(await browser.evaluate(`document.getElementById('rangeMax').value`), '9000');
   assert.equal(await isHidden('adjust'), false);
   assert.deepEqual(await centre(), before);
+  assertNoLogs();
+});
+
+await test('the readout names the pixel drawn under the pointer, in any window and at any position', async () => {
+  // Red = x, green = y (modulo 256). A window of odd size centres an image half a
+  // pixel off, and zooming about a point leaves it anywhere; at 100% or 200% every
+  // screen pixel shows a single image pixel, which the readout must name.
+  const mismatches = `(() => {
+    const stage = document.getElementById('stage');
+    const r = stage.getBoundingClientRect();
+    const g = document.getElementById('canvas').getContext('2d');
+    const bad = [];
+    // Positions inside screen pixels (not on their edges, which would leave it to rounding which one is meant).
+    const at = (size, f, k) => (Math.floor(size * f * devicePixelRatio) + [0.25, 0.5, 0.75][k % 3]) / devicePixelRatio;
+    for (let i = 0; i < 15; i++) {
+      for (let j = 0; j < 15; j++) {
+        const cx = at(r.width, 0.3 + (0.4 * i) / 14, i);
+        const cy = at(r.height, 0.3 + (0.4 * j) / 14, j + 1);
+        stage.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + cx, clientY: r.top + cy, bubbles: true, pointerId: 1 }));
+        const pos = document.getElementById('statusPos').textContent.match(/\\d+/g)?.map(Number);
+        const d = g.getImageData(Math.floor(cx * devicePixelRatio), Math.floor(cy * devicePixelRatio), 1, 1).data;
+        if (pos && d[3] === 255 && (d[0] !== pos[0] % 256 || d[1] !== pos[1] % 256)) bad.push({ at: [cx, cy], readout: pos, drawn: [d[0], d[1]] });
+      }
+    }
+    return bad.slice(0, 3);
+  })()`;
+  const zoom = () => text('zoomLabel');
+  const doubleClick = (fx, fy) =>
+    browser.evaluate(`(() => {
+      const r = document.getElementById('stage').getBoundingClientRect();
+      document.getElementById('stage').dispatchEvent(new MouseEvent('dblclick', { clientX: r.left + r.width * ${fx}, clientY: r.top + r.height * ${fy}, bubbles: true }));
+    })()`);
+  const check = async (expectedZoom, what) => {
+    await stable();
+    assert.equal(await zoom(), expectedZoom, what);
+    assert.deepEqual(await browser.evaluate(mismatches), [], what);
+  };
+  try {
+    for (const [width, height, dpr] of [[1000, 650, 1], [1001, 651, 1], [1001, 651, 2]]) {
+      await browser.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false });
+      const where = `${width} × ${height} at ${dpr}x`;
+      // A small image: centred at 100%, then at 200%.
+      await open('xy_rgb.tif');
+      await check('100%', `${where}, small image fitted`);
+      await doubleClick(0.45, 0.55);
+      await check('200%', `${where}, small image at 200%`);
+      // A large image at 100%: about the centre, then about a point.
+      await open('xy_rgb_large.tif');
+      await stable();
+      await browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: '1', bubbles: true }))`);
+      await check('100%', `${where}, large image at 100%`);
+      await open('xy_rgb_large.tif');
+      await stable();
+      await doubleClick(0.3137, 0.6071);
+      await check('100%', `${where}, large image at 100% about a point`);
+    }
+  } finally {
+    await browser.send('Emulation.setDeviceMetricsOverride', { width: 1000, height: 650, deviceScaleFactor: 1, mobile: false });
+  }
   assertNoLogs();
 });
 

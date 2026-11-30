@@ -260,6 +260,13 @@ def geotiff(name, data, keys, ascii=None, scale=None, tiepoint=None, transformat
     tifffile.imwrite(path(name), data, extratags=tags)
 
 
+# Red = x, green = y (modulo 256): which pixel is drawn where on screen. The large
+# one is larger than the test window at 100%, and three display tiles wide.
+for name, (xy_h, xy_w) in [('xy_rgb.tif', (150, 200)), ('xy_rgb_large.tif', (800, 1200))]:
+    xy_y, xy_x = np.mgrid[0:xy_h, 0:xy_w]
+    tifffile.imwrite(path(name), np.stack([xy_x % 256, xy_y % 256, np.zeros_like(xy_x)], -1).astype(np.uint8),
+                     photometric='rgb', compression='deflate')
+
 geo = (mx + my).astype(np.uint8)
 # WGS 84 / UTM zone 17N, 10 m pixels, top left corner at (630000, 4834000).
 geotiff('geo_utm.tif', geo,

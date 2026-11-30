@@ -237,7 +237,11 @@ async function createWorker(): Promise<Worker> {
   return w;
 }
 
+/** Counts starts: one that a newer start overtook while fetching the worker gives up. */
+let starts = 0;
+
 async function start(fileSize: number): Promise<void> {
+  const started = ++starts;
   worker?.terminate();
   worker = undefined;
   hostReads.clear();
@@ -255,12 +259,19 @@ async function start(fileSize: number): Promise<void> {
     showMessage('The file is empty.');
     return;
   }
+  let created: Worker;
   try {
-    worker = await createWorker();
+    created = await createWorker();
   } catch (error) {
-    showMessage(`Could not start the decoder: ${String(error)}`);
+    if (started === starts) showMessage(`Could not start the decoder: ${String(error)}`);
     return;
   }
+  if (started !== starts) {
+    // The file changed again meanwhile: the newer start opens it.
+    created.terminate();
+    return;
+  }
+  worker = created;
   postToWorker({ type: 'open', fileSize });
 }
 
@@ -500,11 +511,12 @@ function tileSpec(page: PageInfo, z: number, i: number, j: number): TileSpec {
 /** Image area in view, in full-resolution pixels. */
 function visibleWindow(page: PageInfo): PixelWindow | undefined {
   const s = view.scale;
+  const [ox, oy] = origin();
   const visible: PixelWindow = [
-    Math.max(0, Math.floor(-view.tx / s)),
-    Math.max(0, Math.floor(-view.ty / s)),
-    Math.min(page.width, Math.ceil((stage.clientWidth - view.tx) / s)),
-    Math.min(page.height, Math.ceil((stage.clientHeight - view.ty) / s)),
+    Math.max(0, Math.floor(-ox / s)),
+    Math.max(0, Math.floor(-oy / s)),
+    Math.min(page.width, Math.ceil((stage.clientWidth - ox) / s)),
+    Math.min(page.height, Math.ceil((stage.clientHeight - oy) / s)),
   ];
   return visible[2] > visible[0] && visible[3] > visible[1] ? visible : undefined;
 }
@@ -1126,6 +1138,18 @@ function applySavedView(saved: SavedState['view'] | undefined): void {
 // View transform
 // ---------------------------------------------------------------------------
 
+/**
+ * Where the image's top left corner is drawn, in CSS pixels: the view's
+ * position on a whole device pixel. Image pixels then line up with screen
+ * pixels (at 100% one covers one exactly), and the pointer readout names the
+ * pixel drawn under the pointer: a position between device pixels (an odd-sized
+ * window centres the image half a pixel off) would leave that to rounding.
+ */
+function origin(): [number, number] {
+  const dpr = devicePixelRatio;
+  return [Math.round(view.tx * dpr) / dpr, Math.round(view.ty * dpr) / dpr];
+}
+
 function fitScale(): number {
   const page = currentPage();
   if (!page) {
@@ -1259,8 +1283,8 @@ function draw(): void {
 function deviceRect(page: PageInfo, window: PixelWindow): [number, number, number, number] {
   const dpr = devicePixelRatio;
   const s = view.scale * dpr;
-  const ox = view.tx * dpr;
-  const oy = view.ty * dpr;
+  const ox = Math.round(view.tx * dpr);
+  const oy = Math.round(view.ty * dpr);
   return [
     Math.round(ox + window[0] * s),
     Math.round(oy + window[1] * s),
@@ -1571,10 +1595,39 @@ function pixelUnder(event: MouseEvent): { x: number; y: number } | undefined {
   if (!page || page.unsupported) {
     return undefined;
   }
+  const dpr = devicePixelRatio;
   const [px, py] = stagePoint(event);
-  const x = Math.floor((px - view.tx) / view.scale);
-  const y = Math.floor((py - view.ty) / view.scale);
+  let x: number;
+  let y: number;
+  if (view.scale * dpr >= 1) {
+    // A screen pixel shows (part of) one image pixel: the one drawn there.
+    x = drawnPixel(Math.floor(px * dpr), Math.round(view.tx * dpr), page.width);
+    y = drawnPixel(Math.floor(py * dpr), Math.round(view.ty * dpr), page.height);
+  } else {
+    // Zoomed out, a screen pixel shows several: the one at the pointer.
+    x = Math.floor((px - view.tx) / view.scale);
+    y = Math.floor((py - view.ty) / view.scale);
+  }
   return x >= 0 && y >= 0 && x < page.width && y < page.height ? { x, y } : undefined;
+}
+
+/**
+ * The image pixel (along one axis) drawn at the centre of device pixel `d`,
+ * the image starting at device pixel `start`: through the full-resolution tile
+ * that covers it, whose edges drawTile rounds to device pixels (deviceRect).
+ */
+function drawnPixel(d: number, start: number, size: number): number {
+  const s = view.scale * devicePixelRatio;
+  const last = Math.max(0, Math.ceil(size / TILE_SIZE) - 1);
+  let t = Math.max(0, Math.min(last, Math.floor((d + 0.5 - start) / s / TILE_SIZE)));
+  const edges = (k: number) => [Math.round(start + k * TILE_SIZE * s), Math.round(start + Math.min(size, (k + 1) * TILE_SIZE) * s)];
+  let [e0, e1] = edges(t);
+  if (d < e0 && t > 0) [e0, e1] = edges(--t);
+  else if (d >= e1 && t < last) [e0, e1] = edges(++t);
+  const first = t * TILE_SIZE;
+  const span = Math.min(size, first + TILE_SIZE) - first;
+  // (A centre exactly on the edge of two pixels, at some zooms on some screens, may show either.)
+  return first + Math.floor(((d + 0.5 - e0) / Math.max(1, e1 - e0)) * span);
 }
 
 stage.addEventListener(
@@ -1801,6 +1854,19 @@ for (const select of bandSelects) {
 
 new ResizeObserver(() => layout()).observe(stage);
 new ResizeObserver(() => drawHistogram()).observe(histCanvas);
+// A screen of another pixel density (the window moved) changes no CSS size: draw again for it.
+function watchPixelRatio(): void {
+  matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener(
+    'change',
+    () => {
+      layout();
+      drawHistogram();
+      watchPixelRatio();
+    },
+    { once: true },
+  );
+}
+watchPixelRatio();
 new MutationObserver(() => {
   draw();
   drawHistogram();
