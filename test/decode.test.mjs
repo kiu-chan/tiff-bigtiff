@@ -29,6 +29,7 @@ await esbuild.build({
       `export * from './src/shared/display.ts';`,
       `export * from './src/shared/geo.ts';`,
       `export * from './src/shared/colormaps.ts';`,
+      `export { setJpeg2000Wasm, readJpeg2000Header, Jpeg2000Decoder } from './src/webview/jpeg2000.ts';`,
     ].join('\n'),
     resolveDir: root,
     loader: 'ts',
@@ -38,8 +39,23 @@ await esbuild.build({
   platform: 'node',
   outfile: bundle,
   logLevel: 'error',
+  // The OpenJPEG module (Emscripten) expects CommonJS globals in Node.js.
+  banner: {
+    js: [
+      `import { createRequire as __createRequire } from 'node:module';`,
+      `import { dirname as __dirnameOf } from 'node:path';`,
+      `import { fileURLToPath as __pathOf } from 'node:url';`,
+      `const require = __createRequire(import.meta.url);`,
+      `const __filename = __pathOf(import.meta.url);`,
+      `const __dirname = __dirnameOf(__filename);`,
+    ].join('\n'),
+  },
 });
 const lib = await import(pathToFileURL(bundle).href);
+lib.setJpeg2000Wasm(async () => {
+  const wasm = readFileSync(join(root, 'dist', 'webview', 'openjpeg.wasm'));
+  return wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength);
+});
 
 async function openFixture(name) {
   const handle = await open(join(fixtures, name), 'r');
@@ -505,6 +521,144 @@ await test('subifd_pyramid.tif uses the levels in its SubIFDs', () =>
     assert.equal(preview.image.getWidth(), 512, 'preview should come from the smallest level');
     assert.ok(tiff.reads() - readsBefore < 20, `too many reads: ${tiff.reads() - readsBefore}`);
     assert.deepEqual(pixel(preview, 100, 50), [176, 176, 176, 255]);
+    return preview;
+  }),
+);
+
+console.log('JPEG 2000');
+for (const [name, tolerance] of [
+  ['jpeg2000_rgb.tif', 0],
+  ['jpeg2000_planar.tif', 0],
+  ['aperio_33005.tif', 0],
+  // YCbCr rounded to 8 bits, then converted back.
+  ['aperio_33003.tif', 1],
+]) {
+  await test(name, () =>
+    withFixture(name, async (tiff) => {
+      assert.equal(tiff.pages[0].info.unsupported, undefined);
+      const result = await renderFull(tiff.pages[0]);
+      assertMatchesRgb(result, tolerance, 'rgb8.tif');
+      return result;
+    }),
+  );
+}
+
+await test('jpeg2000_gray16.tif', () =>
+  withFixture('jpeg2000_gray16.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    const ref = loadNpy('jpeg2000_gray16_reference.npy');
+    const [h, w] = ref.shape;
+    const region = await lib.readRegion(page, page.images[0], [0, 0, w, h], w, h);
+    let wrong = 0;
+    for (let i = 0; i < w * h; i++) if (region.data[0][i] !== ref.data[i]) wrong++;
+    assert.equal(wrong, 0, `${wrong} values differ`);
+    assert.deepEqual(await lib.readPixel(page, 399, 299), [ref.data[299 * w + 399]]);
+  }),
+);
+
+/** The first tile of a fixture, as stored. */
+async function firstTile(tiff) {
+  const fd = tiff.pages[0].images[0].getFileDirectory();
+  const [offset, length] = (await Promise.all([fd.loadValueIndexed('TileOffsets', 0), fd.loadValueIndexed('TileByteCounts', 0)])).map(Number);
+  const bytes = readFileSync(join(fixtures, tiff.name)).subarray(offset, offset + length);
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+}
+
+for (const [name, levels] of [
+  ['jpeg2000_rgb.tif', 4],
+  // Decoded at half size, then sampled.
+  ['jpeg2000_one_level.tif', 1],
+]) {
+  await test(`${name}: tiles decode at a quarter of their size`, () =>
+    withFixture(name, async (tiff) => {
+      tiff.name = name;
+      const tile = await firstTile(tiff);
+      const header = lib.readJpeg2000Header(new Uint8Array(tile));
+      assert.deepEqual(header, { width: 128, height: 128, components: 3, bits: 8, signed: false, levels });
+      const decoder = new lib.Jpeg2000Decoder({
+        tileWidth: 128,
+        tileHeight: 128,
+        planarConfiguration: 1,
+        bitsPerSample: [8, 8, 8],
+        samplesPerPixel: 3,
+        sampleFormat: 1,
+        photometric: 2,
+        compression: 34712,
+      });
+      const quarter = new Uint8Array(await decoder.decodeScaled(tile, 4));
+      assert.equal(quarter.length, 32 * 32 * 3);
+      // Close to the average of each 4 × 4 block.
+      const ref = loadNpy('rgb8_reference.npy');
+      let sum = 0;
+      for (let y = 0; y < 32; y++) {
+        for (let x = 0; x < 32; x++) {
+          for (let c = 0; c < 3; c++) {
+            let mean = 0;
+            for (let dy = 0; dy < 4; dy++) for (let dx = 0; dx < 4; dx++) mean += ref.data[((y * 4 + dy) * 400 + x * 4 + dx) * 3 + c] / 16;
+            sum += Math.abs(quarter[(y * 32 + x) * 3 + c] - mean);
+          }
+        }
+      }
+      const error = sum / (32 * 32 * 3);
+      assert.ok(error < 3, `mean difference ${error.toFixed(2)} from the 4 × 4 averages`);
+      // The decoder is still fine for full-size tiles.
+      assert.deepEqual(Array.from(new Uint8Array(await decoder.decode(tile)).subarray(0, 3)), Array.from(ref.data.subarray(0, 3)));
+    }),
+  );
+}
+
+await test('a broken JPEG 2000 tile is reported, and the next one decodes', () =>
+  withFixture('jpeg2000_rgb.tif', async (tiff) => {
+    tiff.name = 'jpeg2000_rgb.tif';
+    const tile = new Uint8Array(await firstTile(tiff));
+    const decoder = new lib.Jpeg2000Decoder({
+      tileWidth: 128,
+      tileHeight: 128,
+      planarConfiguration: 1,
+      bitsPerSample: [8, 8, 8],
+      samplesPerPixel: 3,
+      sampleFormat: 1,
+      photometric: 2,
+      compression: 34712,
+    });
+    await assert.rejects(decoder.decode(tile.slice(0, 40).buffer), /JPEG 2000/);
+    const broken = tile.slice();
+    broken.fill(0x55, 200, 400);
+    await decoder.decode(broken.buffer).catch(() => undefined); // damaged data: an error or noise
+    assert.equal(new Uint8Array(await decoder.decode(tile.buffer))[0], 0);
+  }),
+);
+
+await test('aperio_slide.svs: the pyramid, and the thumbnail, label and macro as pages', () =>
+  withFixture('aperio_slide.svs', async (tiff) => {
+    assert.deepEqual(
+      tiff.info.pages.map((p) => [p.name, p.width, p.height]),
+      [
+        [undefined, 2048, 1536],
+        ['Thumbnail', 512, 384],
+        ['Label', 300, 200],
+        ['Macro', 600, 200],
+      ],
+    );
+    const page = tiff.pages[0];
+    assert.equal(page.info.compression, 'JPEG 2000 (Aperio RGB)');
+    assert.deepEqual(
+      page.info.levels.map((l) => l.width),
+      [2048, 512],
+    );
+    const slide = (x, y) => [((Math.floor(x / 64) + Math.floor(y / 64)) % 2) * 200 + 20, Math.floor(x / 8), Math.floor(y / 6), 255];
+    const readsBefore = tiff.reads();
+    const preview = await render(page, [0, 0, 2048, 1536], 512, 384);
+    assert.equal(preview.image.getWidth(), 512, 'the preview comes from the reduced level');
+    assert.ok(tiff.reads() - readsBefore < 10, `too many reads: ${tiff.reads() - readsBefore}`);
+    assert.deepEqual(pixel(preview, 100, 50), slide(400, 200));
+    const detail = await render(page, [1000, 700, 1064, 764], 64, 64);
+    assert.deepEqual(pixel(detail, 10, 10), slide(1010, 710));
+    // Half size: the baseline's tiles, decoded at half size.
+    const half = await render(page, [0, 0, 2048, 1536], 1024, 768);
+    assert.equal(half.image.getWidth(), 2048);
+    const got = pixel(half, 100, 50);
+    slide(200, 100).forEach((v, c) => assert.ok(Math.abs(got[c] - v) <= 2, `half size: ${got} vs ${slide(200, 100)}`));
     return preview;
   }),
 );

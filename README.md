@@ -11,10 +11,10 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8` or `.tf2` file and it opens in the view
 - **Classic TIFF and BigTIFF** (64-bit offsets), little- and big-endian.
 - **Huge images**: the image is shown as tiles, like a map. Only the tiles in view are read, at the level of detail the zoom needs: a rough overview first, then sharper tiles as they arrive. Multi-gigabyte files are never loaded whole, not even uncompressed images stored as a single strip (as tifffile and ImageJ write them), and tiles already shown are kept for panning and zooming back.
 - **Gigapixel images without overviews** (e.g. whole-slide scans): the overview appears within about a second, zooming into any area shows it at full resolution almost immediately, and the zoomed-out view sharpens progressively, starting from the centre.
-- **Fast JPEG**: JPEG tiles are decoded by the browser's native decoder, in parallel, and at 1/2, 1/4 or 1/8 size when that is all the zoom needs.
-- **Pyramids / overviews**, as reduced-resolution images (e.g. Cloud Optimized GeoTIFF) or in SubIFDs (e.g. OME-TIFF): the smallest level that is sharp enough is used automatically.
+- **Fast JPEG**: JPEG tiles are decoded by the browser's native decoder, in parallel, and at 1/2, 1/4 or 1/8 size when that is all the zoom needs. JPEG 2000 tiles are decoded at reduced size too.
+- **Pyramids / overviews**, as reduced-resolution images (e.g. Cloud Optimized GeoTIFF), in SubIFDs (e.g. OME-TIFF), or as the levels of an Aperio slide (SVS): the smallest level that is sharp enough is used automatically. A slide's thumbnail, label and macro images are pages of their own.
 - **Multi-page** files: switch pages from the toolbar or with <kbd>PageUp</kbd> / <kbd>PageDown</kbd>.
-- **Compression**: none, LZW, Deflate, JPEG, PackBits, Zstandard, WebP, LERC, and CCITT fax (modified Huffman RLE, Group 3, Group 4).
+- **Compression**: none, LZW, Deflate, JPEG, JPEG 2000 (including Aperio's), PackBits, Zstandard, WebP, LERC, and CCITT fax (modified Huffman RLE, Group 3, Group 4).
 - **Pixel formats**: unsigned integers of 1 to 32 or 64 bits, signed integers of 8, 16, 24, 32 or 64 bits, 16/32/64-bit floating point; either byte order, tiled or striped, chunky or planar.
 - **Colour models**: grayscale (WhiteIsZero / BlackIsZero), RGB, palette, CMYK, YCbCr, CIE L\*a\*b\*, with alpha (associated or unassociated).
 - **High bit depth and float data** are contrast-stretched: *min–max*, *2%–98%*, the *full range* of the data type, or a *custom* range. NaN and GDAL NoData pixels are shown as transparent and left out of the statistics.
@@ -60,7 +60,8 @@ This viewer is registered as the default editor for TIFF files. To open a file w
 
 ## Limitations
 
-- Not supported: JPEG 2000 (e.g. some Aperio SVS), old-style JPEG (compression 6), LZMA, JPEG XL, and uncompressed chroma-subsampled YCbCr.
+- Not supported: old-style JPEG (compression 6), LZMA, JPEG XL, uncompressed chroma-subsampled YCbCr, and JPEG 2000 with other than 1 or 3 components.
+- Whole-slide formats whose levels are separate images without a mark (other than Aperio SVS), such as Hamamatsu NDPI, show each level as a page.
 - A sharp whole-image view of a huge image without pyramid levels needs every tile of the file, so zoomed all the way out it sharpens over a while (about 2 minutes for a 52-gigapixel, 9 GB slide); a rough overview is shown meanwhile. Zooming in only reads the area in view.
 - In VS Code for the Web, files are read whole (it cannot read part of a file), so files larger than the browser's memory do not open there.
 - Latitude and longitude are shown for geographic coordinates, Web Mercator, and UTM on WGS 84, NAD83, ETRS89 and GDA; other projections show map coordinates only.
@@ -76,6 +77,7 @@ python3 test/make_fixtures.py   # writes test/fixtures/
 npm test               # decoder tests against the fixtures, and extension host tests
 npm run test:browser   # the webview in headless Chrome (set CHROME if it is not found)
 npm run package        # build tiff-bigtiff-<version>.vsix
+npm run notices        # update ThirdPartyNotices.txt after changing dependencies
 ```
 
 Press <kbd>F5</kbd> in VS Code to launch an Extension Development Host.
@@ -93,7 +95,8 @@ Set the version in `package.json` and write its section in `CHANGELOG.md`, then 
 - `src/shared/display.ts`, `colormaps.ts`, `geo.ts`: what a page looks like with a choice of bands, contrast and colour map; colour maps; map coordinates.
 - `src/webview/ccitt.ts`: CCITT T.4 / T.6 fax decoder.
 - `src/webview/jpeg.ts`: JPEG tile decoding with the browser's native decoder, optionally at reduced size (geotiff.js' decoder as fallback).
+- `src/webview/jpeg2000.ts`: JPEG 2000 tile decoding with OpenJPEG (WebAssembly, `dist/webview/openjpeg.wasm`), optionally at reduced size.
 
 ## License
 
-[MIT](LICENSE). Bundles [geotiff.js](https://github.com/geotiffjs/geotiff.js) (MIT). The viridis, magma, inferno and plasma colour maps are by Nathaniel J. Smith, Stéfan van der Walt and Eric Firing (CC0); turbo is by Anton Mikhailov, © Google LLC (Apache License 2.0), in the approximation of [d3-scale-chromatic](https://github.com/d3/d3-scale-chromatic).
+[MIT](LICENSE). Bundles [geotiff.js](https://github.com/geotiffjs/geotiff.js) (MIT) and [OpenJPEG](https://github.com/uclouvain/openjpeg) (BSD 2-clause, built for WebAssembly by [Cornerstone](https://github.com/cornerstonejs/codecs), MIT). The viridis, magma, inferno and plasma colour maps are by Nathaniel J. Smith, Stéfan van der Walt and Eric Firing (CC0); turbo is by Anton Mikhailov, © Google LLC (Apache License 2.0), in the approximation of [d3-scale-chromatic](https://github.com/d3/d3-scale-chromatic). The licenses of all bundled code are in [ThirdPartyNotices.txt](ThirdPartyNotices.txt).

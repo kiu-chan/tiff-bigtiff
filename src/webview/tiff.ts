@@ -16,6 +16,7 @@ import {
 } from '../shared/protocol';
 import { decodeCcitt } from './ccitt';
 import { JpegDecoder, usesNativeJpeg } from './jpeg';
+import { Jpeg2000Decoder } from './jpeg2000';
 import type { MessageSource } from './messageSource';
 
 type Sample = ArrayLike<number> & { [index: number]: number };
@@ -74,8 +75,9 @@ const COMPRESSION_NAMES: Record<number, string> = {
   8: 'Deflate',
   32946: 'Deflate (legacy)',
   32773: 'PackBits',
-  33003: 'JPEG 2000 (Aperio)',
-  33005: 'JPEG 2000 (Aperio)',
+  33003: 'JPEG 2000 (Aperio YCbCr)',
+  33004: 'JPEG 2000 (lossy)',
+  33005: 'JPEG 2000 (Aperio RGB)',
   34712: 'JPEG 2000',
   34887: 'LERC',
   34925: 'LZMA',
@@ -83,7 +85,9 @@ const COMPRESSION_NAMES: Record<number, string> = {
   50001: 'WebP',
   50002: 'JPEG XL',
 };
-const SUPPORTED_COMPRESSIONS = new Set([1, 2, 3, 4, 5, 7, 8, 32946, 32773, 34887, 50000, 50001]);
+/** JPEG 2000 in its TIFF variants (decoded with OpenJPEG, see jpeg2000.ts). */
+const JPEG2000_COMPRESSIONS = new Set([33003, 33004, 33005, 34712]);
+const SUPPORTED_COMPRESSIONS = new Set([1, 2, 3, 4, 5, 7, 8, 32946, 32773, 34887, 50000, 50001, ...JPEG2000_COMPRESSIONS]);
 
 const PHOTOMETRIC_NAMES: Record<number, string> = {
   0: 'WhiteIsZero',
@@ -118,8 +122,8 @@ const LERC = 34887;
 let decodersRegistered = false;
 
 /**
- * Adds CCITT fax support (compression 2, 3, 4), which geotiff.js does not ship,
- * and replaces its JPEG decoder with one that uses the browser's native decoder.
+ * Adds CCITT fax (compression 2, 3, 4) and JPEG 2000, which geotiff.js does not
+ * ship, and replaces its JPEG decoder with one that uses the browser's native decoder.
  */
 export function registerDecoders(): void {
   if (decodersRegistered) {
@@ -167,6 +171,32 @@ export function registerDecoders(): void {
           compression,
           t4Options: Number((await value(Tag.T4Options)) ?? 0),
           fillOrder: Number((await value(Tag.FillOrder)) ?? 1),
+        } as never;
+      },
+      false,
+    );
+  }
+
+  for (const compression of JPEG2000_COMPRESSIONS) {
+    addDecoder(
+      compression,
+      async () => Jpeg2000Decoder as never,
+      async (fd) => {
+        const value = async (id: number) => (fd.hasTag(id) ? fd.loadValue(id) : undefined);
+        const tiled = fd.hasTag(Tag.TileWidth);
+        const imageLength = Number(await value(Tag.ImageLength));
+        return {
+          tileWidth: Number(await value(tiled ? Tag.TileWidth : Tag.ImageWidth)),
+          tileHeight: tiled
+            ? Number(await value(Tag.TileLength))
+            : Math.min(Number((await value(Tag.RowsPerStrip)) ?? imageLength), imageLength),
+          planarConfiguration: Number((await value(Tag.PlanarConfiguration)) ?? 1),
+          bitsPerSample: toArray(await value(Tag.BitsPerSample)),
+          predictor: 1,
+          samplesPerPixel: Number((await value(Tag.SamplesPerPixel)) ?? 1),
+          sampleFormat: toArray(await value(Tag.SampleFormat))[0] ?? 1,
+          photometric: Number((await value(Tag.Photometric)) ?? 2),
+          compression,
         } as never;
       },
       false,
@@ -272,9 +302,25 @@ export async function openTiff(source: MessageSource): Promise<OpenedTiff> {
 
   const pages: Page[] = [];
   const masks: Page[] = [];
+  let aperio = false;
   for (let ifd = 0; ifd < ifdCount; ifd++) {
     const image = await tiff.getImage(ifd);
     const subfileType = Number((await tagValue(image, Tag.NewSubfileType)) ?? 0);
+    const description = await tagValue(image, Tag.ImageDescription);
+    if (ifd === 0) {
+      aperio = typeof description === 'string' && description.startsWith('Aperio');
+    } else if (aperio && pages.length) {
+      // An Aperio slide (SVS): its pyramid levels are the other tiled images, not
+      // marked as reduced; the thumbnail, label and macro images are stripped.
+      if (image.isTiled && isReducedVersion(pages[0].images[0], image)) {
+        pages[0].images.push(image);
+      } else {
+        const page = await describePage(image, ifd);
+        page.info.name = ifd === 1 ? 'Thumbnail' : associatedImageName(description);
+        pages.push(page);
+      }
+      continue;
+    }
     const last = pages[pages.length - 1];
     const isReduced = (subfileType & 1) !== 0;
     if (
@@ -363,21 +409,32 @@ async function subIfdLevels(tiff: GeoTIFF, page: Page): Promise<GeoTIFFImage[]> 
   for (const image of candidates) {
     if (!image) continue;
     // SubIFDs can also hold other things (thumbnails, raw data): keep smaller
-    // versions of the same samples with the same shape.
+    // versions of the same samples, marked as reduced or with the same shape.
     const reduced = (Number((await tagValue(image, Tag.NewSubfileType)) ?? 0) & 1) !== 0;
-    const sameSamples =
-      image.getSamplesPerPixel() === full.getSamplesPerPixel() &&
-      image.getBitsPerSample(0) === full.getBitsPerSample(0) &&
-      image.getSampleFormat(0) === full.getSampleFormat(0);
-    const smaller = image.getWidth() < full.getWidth() && image.getHeight() < full.getHeight();
-    const sameShape =
-      Math.abs(image.getWidth() / full.getWidth() - image.getHeight() / full.getHeight()) <
-      0.02 + 2 / Math.min(image.getWidth(), image.getHeight());
-    if (sameSamples && smaller && (reduced || sameShape)) {
+    if (isReducedVersion(full, image, reduced)) {
       levels.push(image);
     }
   }
   return levels;
+}
+
+/** Whether `image` can be a reduced-resolution version of `full`: the same samples, smaller, and the same shape. */
+function isReducedVersion(full: GeoTIFFImage, image: GeoTIFFImage, anyShape = false): boolean {
+  const sameSamples =
+    image.getSamplesPerPixel() === full.getSamplesPerPixel() &&
+    image.getBitsPerSample(0) === full.getBitsPerSample(0) &&
+    image.getSampleFormat(0) === full.getSampleFormat(0);
+  const smaller = image.getWidth() < full.getWidth() && image.getHeight() < full.getHeight();
+  const sameShape =
+    Math.abs(image.getWidth() / full.getWidth() - image.getHeight() / full.getHeight()) <
+    0.02 + 2 / Math.min(image.getWidth(), image.getHeight());
+  return sameSamples && smaller && (anyShape || sameShape);
+}
+
+/** "Label" or "Macro": an Aperio image's description says what it is on its second line ("label 415x422"). */
+function associatedImageName(description: unknown): string | undefined {
+  const word = typeof description === 'string' ? description.split(/\r?\n/)[1]?.trim().split(/\s+/)[0] : undefined;
+  return word && /^[a-z]+$/i.test(word) ? word[0].toUpperCase() + word.slice(1).toLowerCase() : undefined;
 }
 
 /** Uncompressed strips larger than this are read in parts (see chopStrips). */
@@ -491,8 +548,9 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
       kind = spp >= 4 ? 'cmyk' : 'gray';
       break;
     case 6:
-      // The native JPEG decoder already converts YCbCr to RGB.
-      kind = spp >= 3 ? (compression === 7 && usesNativeJpeg(6, spp) ? 'rgb' : 'ycbcr') : 'gray';
+      // The native JPEG decoder and the JPEG 2000 decoder already convert YCbCr to RGB.
+      kind =
+        spp >= 3 ? ((compression === 7 && usesNativeJpeg(6, spp)) || JPEG2000_COMPRESSIONS.has(compression) ? 'rgb' : 'ycbcr') : 'gray';
       break;
     case 8:
       kind = spp >= 3 ? 'lab' : 'gray';
@@ -926,9 +984,10 @@ function layoutOf(image: GeoTIFFImage): Promise<SampleLayout[]> {
       // geotiff.js unpacks samples that do not fill whole bytes into 8, 16 or 32-bit values.
       const unpacked = formats[0] === 1 && bits[0] % 8 !== 0 && bits[0] < 32;
       const sizes = bits.map((b) => (unpacked ? (bits[0] <= 8 ? 1 : bits[0] <= 16 ? 2 : 4) : b / 8));
-      // Decoding leaves these in the platform's byte order: unpacked values, LERC, the
-      // floating point predictor, and horizontal differencing (see decoderFor).
-      const hostOrder = unpacked || compression === LERC || predictor === 3 || (predictor === 2 && sizes[0] > 1);
+      // Decoding leaves these in the platform's byte order: unpacked values, LERC, JPEG 2000,
+      // the floating point predictor, and horizontal differencing (see decoderFor).
+      const hostOrder =
+        unpacked || compression === LERC || JPEG2000_COMPRESSIONS.has(compression) || predictor === 3 || (predictor === 2 && sizes[0] > 1);
       const littleEndian = hostOrder ? PLATFORM_LITTLE_ENDIAN : image.littleEndian;
       const planar = image.planarConfiguration === 2;
       const pixelBytes = sizes.reduce((sum, size) => sum + size, 0);
@@ -1170,7 +1229,7 @@ async function readTile(
       try {
         const decoder = await decoderFor(image);
         if (reduction !== 1) {
-          return (decoder as JpegDecoder).decodeScaled(await readTileBytes(image, tx, ty, sample), reduction);
+          return (decoder as unknown as ScalableDecoder).decodeScaled(await readTileBytes(image, tx, ty, sample), reduction);
         }
         if (isWide(image)) {
           return decodeWide(image, ty, await readTileBytes(image, tx, ty, sample), decoder);
@@ -1214,13 +1273,19 @@ async function readTileBytes(image: GeoTIFFImage, tx: number, ty: number, sample
   return (await source.fetch([{ offset, length }]))[0];
 }
 
+/** A decoder that can decode tiles at reduced size (JPEG, JPEG 2000). */
+interface ScalableDecoder {
+  readonly scalable: boolean;
+  decodeScaled(buffer: ArrayBufferLike, reduction: number): Promise<ArrayBufferLike>;
+}
+
 /**
  * How much smaller than full size tiles of `image` can be decoded when each
  * output pixel spans `step` source pixels: 1, 2, 4 or 8.
  */
 async function tileReduction(image: GeoTIFFImage, step: number): Promise<number> {
-  const decoder = await decoderFor(image);
-  if (!(decoder instanceof JpegDecoder && decoder.scalable && image.isTiled)) {
+  const decoder = (await decoderFor(image)) as unknown as Partial<ScalableDecoder>;
+  if (!(decoder.scalable && typeof decoder.decodeScaled === 'function' && image.isTiled)) {
     return 1;
   }
   const tw = image.getTileWidth();

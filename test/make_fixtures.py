@@ -276,6 +276,52 @@ geotiff('geo_rotated_mercator.tif', geo,
         transformation=(c, -s_, 0, 11686000, -s_, -c, 0, 2391000, 0, 0, 0, 0, 0, 0, 0, 1))
 
 # ---------------------------------------------------------------------------
+# JPEG 2000: lossless codestreams (tifffile writes them with OpenJPEG).
+
+
+def set_compression(name, code, pages=(0,)):
+    """Changes the Compression tag of pages, for the variants tifffile does not write (Aperio's)."""
+    with tifffile.TiffFile(path(name), mode='r+b') as tif:
+        for index in pages:
+            tif.pages[index].tags['Compression'].overwrite(code)
+
+
+tifffile.imwrite(path('jpeg2000_rgb.tif'), rgb8, photometric='rgb', compression='jpeg2000', tile=(128, 128))
+tifffile.imwrite(path('jpeg2000_gray16.tif'), gray16, compression='jpeg2000', tile=(128, 128))
+save_reference('jpeg2000_gray16.tif', gray16)
+tifffile.imwrite(path('jpeg2000_planar.tif'), np.moveaxis(rgb8, -1, 0), photometric='rgb', planarconfig='separate',
+                 compression='jpeg2000', tile=(128, 128))
+# One wavelet decomposition only: tiles cannot be decoded at less than half size.
+tifffile.imwrite(path('jpeg2000_one_level.tif'), rgb8, photometric='rgb', compression='jpeg2000', tile=(128, 128),
+                 compressionargs={'resolutions': 2})
+# Aperio's variants: RGB, and YCbCr components that the codestream does not convert.
+tifffile.imwrite(path('aperio_33005.tif'), rgb8, photometric='rgb', compression='jpeg2000', tile=(128, 128))
+set_compression('aperio_33005.tif', 33005)
+fr, fg, fb = (rgb8[..., c].astype(np.float64) for c in range(3))
+ycc8 = np.clip(np.round(np.stack([0.299 * fr + 0.587 * fg + 0.114 * fb,
+                                  128 - 0.168736 * fr - 0.331264 * fg + 0.5 * fb,
+                                  128 + 0.5 * fr - 0.418688 * fg - 0.081312 * fb], -1)), 0, 255).astype(np.uint8)
+tifffile.imwrite(path('aperio_33003.tif'), ycc8, photometric='rgb', compression='jpeg2000', tile=(128, 128),
+                 compressionargs={'mct': False})
+set_compression('aperio_33003.tif', 33003)
+
+# An Aperio slide: the baseline image, a thumbnail, a reduced level, a label and a macro image.
+# Levels are separate images of the main chain, not marked as reduced. (metadata=None: no
+# second ImageDescription with tifffile's JSON, which readers would take for the description.)
+sy, sx = np.mgrid[0:1536, 0:2048]
+slide = np.stack([(sx // 64 + sy // 64) % 2 * 200 + 20, sx // 8, sy // 6], -1).astype(np.uint8)
+aperio = 'Aperio Image Library v12.0.15 \r\n2048x1536 [0,0 2048x1536] (256x256) J2K/KDU Q=70|AppMag = 20|MPP = 0.5'
+with tifffile.TiffWriter(path('aperio_slide.svs')) as tw:
+    tw.write(slide, photometric='rgb', tile=(256, 256), compression='jpeg2000', description=aperio, metadata=None)
+    tw.write(slide[::4, ::4], photometric='rgb', compression='jpeg', description=aperio + ' -> 512x384', metadata=None)
+    tw.write(slide[::4, ::4], photometric='rgb', tile=(256, 256), compression='jpeg2000', description=aperio + ' -> 512x384', metadata=None)
+    tw.write(np.full((200, 300, 3), 240, np.uint8), photometric='rgb', compression='lzw', subfiletype=1,
+             description='Aperio Image Library v12.0.15\r\nlabel 300x200', metadata=None)
+    tw.write(np.full((200, 600, 3), 90, np.uint8), photometric='rgb', compression='jpeg', subfiletype=9,
+             description='Aperio Image Library v12.0.15\r\nmacro 600x200', metadata=None)
+set_compression('aperio_slide.svs', 33005, pages=(0, 2))
+
+# ---------------------------------------------------------------------------
 # Decoded by the browser only (test/browser).
 
 tifffile.imwrite(path('webp_rgb.tif'), rgb8, photometric='rgb', compression='webp', tile=(128, 128))

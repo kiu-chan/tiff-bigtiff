@@ -1,3 +1,4 @@
+import { copyFileSync, mkdirSync } from 'node:fs';
 import * as esbuild from 'esbuild';
 
 const production = process.argv.includes('--production');
@@ -49,8 +50,14 @@ const builds = [
     platform: 'browser',
     format: 'iife',
     target: 'chrome114',
+    // The OpenJPEG module requires these only when it runs in Node.js.
+    external: ['fs', 'path'],
   },
 ];
+
+// The JPEG 2000 decoder's WebAssembly, fetched by the worker when a file needs it.
+mkdirSync('dist/webview', { recursive: true });
+copyFileSync('node_modules/@cornerstonejs/codec-openjpeg/dist/openjpegwasm_decode.wasm', 'dist/webview/openjpeg.wasm');
 
 if (watch) {
   for (const options of builds) {

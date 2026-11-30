@@ -3,9 +3,11 @@
 !dist/web/extension.js
 !dist/webview/main.js
 !dist/webview/worker.js
+!dist/webview/openjpeg.wasm
 !media/**
 !images/icon.png
 !package.json
 !README.md
 !CHANGELOG.md
 !LICENSE
+!ThirdPartyNotices.txt

@@ -261,7 +261,8 @@ async function start(fileSize: number): Promise<void> {
     showMessage(`Could not start the decoder: ${String(error)}`);
     return;
   }
-  postToWorker({ type: 'open', fileSize, jpeg2000Url: window.TIFF_JPEG2000_URL });
+  // Absolute: the worker runs from a blob: URL, against which nothing relative resolves.
+  postToWorker({ type: 'open', fileSize, jpeg2000Url: new URL(window.TIFF_JPEG2000_URL, location.href).href });
 }
 
 function clearTiles(): void {

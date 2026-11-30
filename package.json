@@ -1,7 +1,7 @@
 {
   "name": "tiff-bigtiff",
   "displayName": "TIFF/BigTIFF",
-  "description": "View TIFF and BigTIFF images in VS Code: multi-page, tiled, pyramidal (COG), 1–64-bit, float data, and LZW / Deflate / JPEG / ZSTD / WebP / LERC / PackBits / CCITT fax compression.",
+  "description": "View TIFF and BigTIFF images in VS Code: huge, tiled and pyramidal files (COG, OME-TIFF, Aperio SVS), 1–64-bit and float data, bands and colour maps, histograms, GeoTIFF coordinates, and LZW / Deflate / JPEG / JPEG 2000 / ZSTD / WebP / LERC / PackBits / CCITT fax compression.",
   "version": "0.2.0",
   "publisher": "monlycute",
   "author": {
@@ -222,9 +222,11 @@
     "package": "vsce package",
     "publish:vsce": "vsce publish",
     "publish:ovsx": "npx --yes ovsx@1.4.0 publish",
-    "test:browser": "npm run build && node test/browser/run.mjs"
+    "test:browser": "npm run build && node test/browser/run.mjs",
+    "notices": "node scripts/third-party-notices.mjs"
   },
   "devDependencies": {
+    "@cornerstonejs/codec-openjpeg": "1.3.6",
     "@types/node": "^20.19.43",
     "@types/vscode": "~1.85.0",
     "@vscode/vsce": "^4.1.1",

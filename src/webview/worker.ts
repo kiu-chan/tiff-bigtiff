@@ -1,5 +1,6 @@
 import { isAdjustable, viewRanges } from '../shared/display';
 import type { ByteRange, DisplaySpec, MainToWorker, TileSpec, ViewStats, WorkerToMain } from '../shared/protocol';
+import { setJpeg2000Wasm } from './jpeg2000';
 import { MessageSource } from './messageSource';
 import {
   addStats,
@@ -385,6 +386,12 @@ scope.onmessage = (event) => {
   const message = event.data;
   switch (message.type) {
     case 'open': {
+      const wasmUrl = message.jpeg2000Url;
+      setJpeg2000Wasm(async () => {
+        const response = await fetch(wasmUrl);
+        if (!response.ok) throw new Error(`The JPEG 2000 decoder could not be loaded (${response.status}).`);
+        return response.arrayBuffer();
+      });
       source = new MessageSource(message.fileSize, requestBytes);
       opened = openTiff(source);
       opened.then(

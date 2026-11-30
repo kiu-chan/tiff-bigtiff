@@ -153,6 +153,9 @@ for (const [name, expected, tolerance = 0] of [
   ['subifd_pyramid.tif', [0]],
   ['uncompressed_u16.tif', [44800]],
   ['nodata_f32_short.tif', [28]],
+  // JPEG 2000: OpenJPEG's WebAssembly, fetched by the worker.
+  ['jpeg2000_rgb.tif', [255, 0, 0]],
+  ['aperio_33003.tif', [255, 0, 0], 1],
 ]) {
   await test(name, async () => {
     await open(name);
@@ -163,6 +166,19 @@ for (const [name, expected, tolerance = 0] of [
     assertNoLogs();
   });
 }
+
+await test('an Aperio slide: its pyramid, and its other images as pages', async () => {
+  await open('aperio_slide.svs');
+  await stable();
+  assert.equal(await message(), '');
+  const options = await browser.evaluate(`Array.from(document.getElementById('page').options, (o) => o.textContent)`);
+  assert.deepEqual(options, ['1 / 4  (2048 × 1536)', '2 / 4 Thumbnail  (512 × 384)', '3 / 4 Label  (300 × 200)', '4 / 4 Macro  (600 × 200)']);
+  const { pos, values } = await readout();
+  const [x, y] = position(pos);
+  assert.deepEqual(values, [((Math.floor(x / 64) + Math.floor(y / 64)) % 2) * 200 + 20, Math.floor(x / 8), Math.floor(y / 6)]);
+  assert.ok((await drawn()) > 0, 'nothing drawn');
+  assertNoLogs();
+});
 
 console.log('Viewer');
 await test('a file replaced while loading shows the new file', async () => {

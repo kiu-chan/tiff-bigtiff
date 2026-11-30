@@ -32,6 +32,8 @@ jobs:
 
       - run: npm ci
       - run: npm run typecheck
+      - name: Third-party notices are up to date
+        run: node scripts/third-party-notices.mjs --check
 
       - name: Test fixtures
         run: |
