@@ -27,6 +27,11 @@
 - JPEG 2000 (compression 34712, and Aperio's 33003 and 33005), decoded with OpenJPEG in WebAssembly, loaded when a file needs it. Zoomed out, tiles are decoded at reduced size.
 - Aperio slides (SVS): the pyramid levels are used, where each was shown as a separate page, and the thumbnail, label and macro images are pages of their own, named. `.svs` files open in the viewer.
 - Opening a TIFF file no longer reports "multiple default editors": the viewer was registered for `*.tif` and `*.TIF` alike, which VS Code matches as one pattern, and so counted twice.
+- LZW images whose code table fills up, as with runs of equal values, are decoded; they failed with "Invalid array length". LZW is now decoded by the extension itself, about a hundred times faster.
+- Faster decoding: Deflate is inflated by the browser's own zlib, and predictors (in particular the floating point predictor, which GDAL uses for float rasters) are undone several times faster.
+- Large pages without small enough pyramid levels are read once, into an overview of 2048 pixels, which the contrast statistics and every zoomed-out view come from; they were read up to three times. Loading progress is shown meanwhile, and 8-bit images appear while it is read. A 10000 × 10000 float32 DEM without overviews is shown whole in 2.5 s instead of 18 s.
+- The pixel readout names the pixel drawn under the pointer; it could name its neighbour in a window of odd size, or after zooming about a point.
+- The view is drawn again, sharp, when the window moves to a screen of another pixel density.
 
 ## 0.1.0
 

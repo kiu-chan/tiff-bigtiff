@@ -175,6 +175,13 @@ write_tiff('int64_pred2.tif', zlib.compress(diff.astype('>u8').tobytes()), ew, e
            sample_format=2, compression=8, predictor=2)
 save_reference('int64_pred2.tif', i64)
 
+# Larger than an overview (2048 pixels across) and without pyramid levels: views
+# of the whole page come from an overview read once.
+oy, ox = np.mgrid[0:1000, 0:3000]
+wide = (ox + oy * 0.5).astype(np.float32)
+wide[100:300, 200:500] = np.nan
+tifffile.imwrite(path('overview_f32.tif'), wide, tile=(256, 256), compression='zlib', predictor=3)
+
 # LZW whose code table fills up (runs of equal values, in large tiles): geotiff.js'
 # decoder loops until it runs out of memory on these.
 runs = np.repeat(np.random.default_rng(3).integers(0, 256, 512 * 512 // 50 + 1, dtype=np.uint8), 50)[:512 * 512]

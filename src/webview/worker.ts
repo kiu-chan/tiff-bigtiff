@@ -7,14 +7,20 @@ import {
   CancelledError,
   chooseLevel,
   clearTileCache,
+  dropOverview,
   histograms,
+  keepOverview,
   openTiff,
+  overviewServes,
+  overviewSize,
+  readOverview,
   readPixel,
   readRegion,
   toRGBA,
   viewOf,
   viewStats,
   type OpenedTiff,
+  type Overview,
   type RegionResult,
 } from './tiff';
 
@@ -138,6 +144,7 @@ function trim(): void {
   rawCache.clear();
   rawCacheBytes = 0;
   clearTileCache();
+  dropOverview();
   source?.clearCache();
 }
 
@@ -222,6 +229,9 @@ function ensureStats(tiff: OpenedTiff, index: number, samples: number[]): Promis
   if (missing.length === 0) {
     return Promise.resolve();
   }
+  if (overviewSize(page)) {
+    return ensureOverview(tiff, index, missing); // which brings the statistics
+  }
   const key = `${index}|${missing.join(',')}`;
   let ready = statsReady.get(key);
   if (!ready) {
@@ -251,6 +261,125 @@ function ensureStats(tiff: OpenedTiff, index: number, samples: number[]): Promis
   return ready;
 }
 
+/** Hears how far the overview reads it waits for have got. */
+interface OverviewListener {
+  onProgress(done: number, total: number): void;
+  /** More rows were read: `partial` holds the overview so far (the rest not read). */
+  onPartial(partial: Overview): void;
+}
+
+interface OverviewRead {
+  promise: Promise<void>;
+  listeners: Set<OverviewListener>;
+}
+
+/** Overview reads in progress, by page and sample. */
+const overviewReads = new Map<string, OverviewRead>();
+
+/**
+ * Reads the overview of `samples` of a page that needs one (see overviewSize),
+ * those neither read nor being read, and keeps it and their statistics.
+ */
+function ensureOverview(tiff: OpenedTiff, index: number, samples: number[], listener?: OverviewListener): Promise<void> {
+  const page = tiff.pages[index];
+  const size = overviewSize(page)!;
+  const reads = new Set<OverviewRead>();
+  const toRead: number[] = [];
+  for (const sample of samples) {
+    const pending = overviewReads.get(`${index}|${sample}`);
+    if (pending) reads.add(pending);
+    else if (!page.overview?.data.has(sample)) toRead.push(sample);
+  }
+  if (toRead.length) {
+    const read: OverviewRead = { listeners: new Set(), promise: Promise.resolve() };
+    let lastPartial = Date.now() - SNAPSHOT_INTERVAL_MS + FIRST_SNAPSHOT_MS;
+    read.promise = (async () => {
+      const { image, window } = chooseLevel(page, [0, 0, page.info.width, page.info.height], size.width);
+      const region = await readRegion(
+        page,
+        image,
+        window,
+        size.width,
+        size.height,
+        {
+          onProgress: (done, total) => read.listeners.forEach((l) => l.onProgress(done, total)),
+          onRows: (rows, snapshot) => {
+            const now = Date.now();
+            if (rows >= size.height || now - lastPartial < SNAPSHOT_INTERVAL_MS || read.listeners.size === 0) return;
+            lastPartial = now;
+            const data = snapshot();
+            const partial: Overview = { ...size, data: new Map(toRead.map((sample, s) => [sample, data[s]])) };
+            read.listeners.forEach((l) => l.onPartial(partial));
+          },
+        },
+        toRead,
+      );
+      keepOverview(page, toRead, region.data, size.width, size.height);
+      addStats(page, toRead, region.data);
+    })();
+    const forget = () => {
+      for (const sample of toRead) {
+        if (overviewReads.get(`${index}|${sample}`) === read) overviewReads.delete(`${index}|${sample}`);
+      }
+    };
+    read.promise.then(forget, forget);
+    for (const sample of toRead) overviewReads.set(`${index}|${sample}`, read);
+    reads.add(read);
+  }
+  const all = Promise.all([...reads].map((r) => r.promise)).then(() => undefined);
+  if (listener && reads.size) {
+    reads.forEach((r) => r.listeners.add(listener));
+    const done = () => reads.forEach((r) => r.listeners.delete(listener));
+    all.then(done, done);
+  }
+  return all;
+}
+
+/**
+ * Renders a display tile of a page with an overview from the overview, read
+ * first if need be, with partial tiles meanwhile. False if the overview has
+ * gone (memory), to read the tile itself instead.
+ */
+async function renderFromOverview(
+  tiff: OpenedTiff,
+  job: Job,
+  view: ReturnType<typeof viewOf>,
+  needsStats: boolean,
+  send: (data: RegionResult['data'], rows: number, final: boolean) => void,
+): Promise<boolean> {
+  const page = tiff.pages[job.page];
+  const { spec } = job;
+  let lastProgress = 0;
+  await ensureOverview(tiff, job.page, view.samples, {
+    onProgress: (done, total) => {
+      const now = Date.now();
+      if (!job.cancelled && (done === total || now - lastProgress > 200)) {
+        lastProgress = now;
+        post({ type: 'progress', generation: job.generation, id: spec.id, done, total });
+      }
+    },
+    onPartial: (partial) => {
+      // A stretch needs the statistics, which come with the whole overview.
+      if (job.cancelled || (needsStats && !viewStats(page, view))) return;
+      const data = readOverview(page, partial, spec.window, spec.outWidth, spec.outHeight, view.samples);
+      try {
+        if (data) send(data, spec.outHeight, false);
+      } catch {
+        // cancelled meanwhile: the read goes on for the others
+      }
+    },
+  });
+  if (needsStats) {
+    await ensureStats(tiff, job.page, view.samples.slice(0, view.colors));
+  }
+  const data = page.overview && readOverview(page, page.overview, spec.window, spec.outWidth, spec.outHeight, view.samples);
+  if (!data) {
+    return false;
+  }
+  send(data, spec.outHeight, true);
+  return true;
+}
+
 async function renderTile(job: Job): Promise<void> {
   const { spec, generation } = job;
   const tiff = await opened!;
@@ -267,21 +396,27 @@ async function renderTile(job: Job): Promise<void> {
   const adjustable = isAdjustable(page.info, view.bands);
   // Only a stretch from the statistics needs them; the full range and a custom one do not.
   const tone = effectiveTone(page.info, view.bands, display.tone, display.range);
-  if (adjustable && (tone === 'minmax' || tone === 'percentile')) {
-    await ensureStats(tiff, job.page, colours);
-  }
-  const ranges = viewRanges(page.info, view.bands, display.tone, display.range, (adjustable && viewStats(page, view)) || []);
+  const needsStats = adjustable && (tone === 'minmax' || tone === 'percentile');
   const { outWidth, outHeight } = spec;
   const send = (data: RegionResult['data'], rows: number, final: boolean) => {
     if (job.cancelled) {
       throw new CancelledError();
     }
+    // The values shown as black and white, from the statistics once known.
+    const ranges = viewRanges(page.info, view.bands, display.tone, display.range, (adjustable && viewStats(page, view)) || []);
     const rgba = toRGBA(view, data, rows * outWidth, ranges, new Uint8ClampedArray(outWidth * outHeight * 4));
     post(
       { type: 'tile', generation, id: spec.id, width: outWidth, height: outHeight, rgba: rgba.buffer as ArrayBuffer, final },
       [rgba.buffer as ArrayBuffer],
     );
   };
+
+  if (overviewServes(page, spec.window, outWidth) && (await renderFromOverview(tiff, job, view, needsStats, send))) {
+    return;
+  }
+  if (needsStats) {
+    await ensureStats(tiff, job.page, colours);
+  }
 
   const key = rawKey(job.page, view.samples, spec);
   let region = rawGet(key);

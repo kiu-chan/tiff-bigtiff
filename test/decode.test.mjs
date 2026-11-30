@@ -823,5 +823,46 @@ await test('files without georeferencing have none', () =>
   }),
 );
 
+console.log('Overviews');
+await test('overview_f32.tif: views of a large page without levels, from its overview', () =>
+  withFixture('overview_f32.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    const size = lib.overviewSize(page);
+    assert.deepEqual(size, { width: 2048, height: 683 });
+    const { image, window } = lib.chooseLevel(page, [0, 0, 3000, 1000], size.width);
+    const region = await lib.readRegion(page, image, window, size.width, size.height);
+    lib.keepOverview(page, [0], region.data, size.width, size.height);
+    // Detail the overview has (or not).
+    assert.equal(lib.overviewServes(page, [0, 0, 3000, 1000], 1024), true);
+    assert.equal(lib.overviewServes(page, [0, 0, 1000, 1000], 1000), false);
+    // Made from the overview, or averaged from the file: the same but for rounding, and
+    // a pixel or so where the NaN square's edge falls.
+    for (const [w, ow, oh] of [[[0, 0, 3000, 1000], 300, 100], [[1000, 300, 1800, 800], 160, 100], [[0, 0, 3000, 1000], 47, 16]]) {
+      const fromOverview = lib.readOverview(page, page.overview, w, ow, oh, [0])[0];
+      const direct = (await lib.readRegion(page, page.images[0], w, ow, oh)).data[0];
+      let far = 0;
+      let nanEdge = 0;
+      for (let i = 0; i < ow * oh; i++) {
+        if (Number.isNaN(fromOverview[i]) !== Number.isNaN(direct[i])) nanEdge++;
+        else if (Math.abs(fromOverview[i] - direct[i]) > 2) far++;
+      }
+      assert.equal(far, 0, `${w} -> ${ow}x${oh}: ${far} values differ by more than 2`);
+      assert.ok(nanEdge <= ow + oh, `${w} -> ${ow}x${oh}: ${nanEdge} NaN mismatches`);
+    }
+    // An overview being read: rows past its data are not read yet.
+    const partial = { width: size.width, height: size.height, data: new Map([[0, region.data[0].subarray(0, size.width * 100)]]) };
+    const top = lib.readOverview(page, partial, [0, 0, 3000, 1000], 300, 100, [0])[0];
+    assert.ok(!Number.isNaN(top[0]) && Number.isNaN(top[300 * 99]), 'unread rows are empty');
+    lib.dropOverview(page);
+    assert.equal(page.overview, undefined);
+  }),
+);
+
+await test('pages with small pyramid levels need no overview', () =>
+  withFixture('pyramid_bigtiff.tif', async (tiff) => {
+    assert.equal(lib.overviewSize(tiff.pages[0]), undefined);
+  }),
+);
+
 console.log(failures ? `\n${failures} test(s) failed` : '\nAll tests passed');
 process.exit(failures ? 1 : 0);

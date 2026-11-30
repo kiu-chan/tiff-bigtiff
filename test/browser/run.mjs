@@ -430,6 +430,23 @@ await test('the default colour map and contrast come from the settings', async (
   assertNoLogs();
 });
 
+await test('a large page without pyramid levels is shown from an overview, with its contrast', async () => {
+  // 3000 x 1000, value x + y / 2, read once at 2048 x 683.
+  await open('overview_f32.tif');
+  await stable();
+  assert.equal(await message(), '');
+  const { pos, values } = await readout();
+  const [x, y] = position(pos);
+  assert.deepEqual(values, [x + y * 0.5], 'the readout comes from the file itself');
+  await browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'h', bubbles: true }))`);
+  await browser.waitFor(`document.getElementById('statsList').children.length > 0`);
+  const [min, max] = await browser.evaluate(`[Number(document.getElementById('rangeMin').value), Number(document.getElementById('rangeMax').value)]`);
+  assert.ok(min >= 0 && min < 2 && max > 3496 && max <= 3498.5, `range ${min} to ${max}`);
+  const grey = Math.round(((x + y * 0.5 - min) * 255) / (max - min));
+  assertClose((await centre()).slice(0, 3), [grey, grey, grey], 3, 'min-max stretch');
+  assertNoLogs();
+});
+
 await test('map coordinates in the status bar and the info panel', async () => {
   await open('geo_utm.tif');
   await stable();

@@ -16,7 +16,7 @@ import {
 } from '../shared/protocol';
 import { decodeCcitt } from './ccitt';
 import { DeflateDecoder } from './deflate';
-import { JpegDecoder, usesNativeJpeg } from './jpeg';
+import { canDecodeJpegScaled, JpegDecoder, usesNativeJpeg } from './jpeg';
 import { Jpeg2000Decoder } from './jpeg2000';
 import { LzwDecoder } from './lzw';
 import type { MessageSource } from './messageSource';
@@ -278,6 +278,10 @@ export interface Page {
   sampleStats: Map<number, SampleStats>;
   /** The three samples of an RGB page pooled. */
   jointStats?: SampleStats;
+  /** Samples read whole at a reduced size, for pages without small pyramid levels (see overviewSize). */
+  overview?: Overview;
+  /** Tiles can be decoded at a reduced size (JPEG, JPEG 2000), which makes views of the whole page cheap. */
+  scalable: boolean;
   /**
    * NoData as decoded samples hold it: cast to the sample type, as GDAL does, so
    * that float32 data tagged "-3.4028235e+38" (float32's minimum, written short) matches.
@@ -708,6 +712,9 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
     sampleStats: new Map(),
     noDataSample: noData === null ? null : format === 3 && bits === 32 ? Math.fround(noData) : noData,
     noDataValue: noData === null ? null : Math.fround(noData),
+    scalable:
+      tiled &&
+      (JPEG2000_COMPRESSIONS.has(compression) || (compression === 7 && usesNativeJpeg(photometric, spp) && canDecodeJpegScaled())),
   };
 }
 
@@ -926,6 +933,188 @@ export function chooseLevel(page: Page, window: PixelWindow, outWidth: number): 
   const x1 = Math.max(x0 + 1, Math.min(image.getWidth(), Math.ceil(window[2] * fx)));
   const y1 = Math.max(y0 + 1, Math.min(image.getHeight(), Math.ceil(window[3] * fy)));
   return { image, window: [x0, y0, x1, y1] };
+}
+
+// ---------------------------------------------------------------------------
+// Overviews of pages without small pyramid levels
+// ---------------------------------------------------------------------------
+
+/** Longest side of a page's overview. */
+const OVERVIEW_SIZE = 2048;
+/**
+ * Most tiles an overview may read. Larger pages show coarse levels sampled
+ * from fewer tiles first, as they would take long to read whole.
+ */
+const OVERVIEW_MAX_TILES = 4096;
+/** Overview data kept, in bytes, for all pages: the least recently used samples go first. */
+const OVERVIEW_BYTES = 96 * 1024 * 1024;
+
+/**
+ * Samples of a whole page read at a reduced size: averaged (or sampled, as
+ * readRegion reads them). Views of the page at that resolution or less are
+ * made from it, and its statistics come from it.
+ */
+export interface Overview {
+  width: number;
+  height: number;
+  data: Map<number, Sample>;
+}
+
+/** Overview samples of all pages, least recently used first. */
+const overviewUse = new Map<Sample, { page: Page; sample: number }>();
+let overviewBytes = 0;
+
+/**
+ * The size of the overview a page needs, if any. Seeing the whole of a page
+ * whose smallest level is large reads every one of its tiles, again for each
+ * level of detail on the way (and for the statistics of its contrast): an
+ * overview read once serves them all. Not for tiles decoded at a reduced size
+ * (JPEG, JPEG 2000), nor for large uncompressed strips, whose sampled views read
+ * only the rows they need (see chopStrips): a view with less detail costs them less.
+ */
+export function overviewSize(page: Page): { width: number; height: number } | undefined {
+  const smallest = page.images[page.images.length - 1];
+  if (Math.max(smallest.getWidth(), smallest.getHeight()) <= OVERVIEW_SIZE || page.scalable) {
+    return undefined;
+  }
+  if (choppedImages.has(smallest)) {
+    // Uncompressed strips: averaged views read every row; sampled ones only some.
+    if (!page.info.averaged || smallest.getWidth() * smallest.getHeight() > AVERAGE_LIMIT) return undefined;
+  } else if (
+    Math.ceil(smallest.getWidth() / smallest.getTileWidth()) * Math.ceil(smallest.getHeight() / smallest.getTileHeight()) >
+    OVERVIEW_MAX_TILES
+  ) {
+    return undefined;
+  }
+  const { width, height } = page.info;
+  const f = OVERVIEW_SIZE / Math.max(width, height);
+  return { width: Math.max(1, Math.round(width * f)), height: Math.max(1, Math.round(height * f)) };
+}
+
+/** Whether the overview has the detail of a view of `window` at `outWidth` pixels across. */
+export function overviewServes(page: Page, window: PixelWindow, outWidth: number): boolean {
+  const size = overviewSize(page);
+  return size !== undefined && outWidth / (window[2] - window[0]) <= (size.width / page.info.width) * 1.001;
+}
+
+/** Keeps the overview of `samples` (as readRegion returned them), within the memory allowed for overviews. */
+export function keepOverview(page: Page, samples: readonly number[], data: Sample[], width: number, height: number): void {
+  if (!page.overview || page.overview.width !== width || page.overview.height !== height) {
+    dropOverview(page);
+    page.overview = { width, height, data: new Map() };
+  }
+  samples.forEach((sample, s) => {
+    const old = page.overview!.data.get(sample);
+    if (old && overviewUse.delete(old)) overviewBytes -= (old as Uint8Array).byteLength;
+    page.overview!.data.set(sample, data[s]);
+    overviewUse.set(data[s], { page, sample });
+    overviewBytes += (data[s] as Uint8Array).byteLength;
+  });
+  for (const [array, { page: owner, sample }] of overviewUse) {
+    if (overviewBytes <= OVERVIEW_BYTES) break;
+    if (owner.overview?.data.get(sample) === array) owner.overview.data.delete(sample);
+    overviewUse.delete(array);
+    overviewBytes -= (array as Uint8Array).byteLength;
+  }
+}
+
+/** Drops a page's overview (or every page's), e.g. while the viewer is hidden. */
+export function dropOverview(page?: Page): void {
+  for (const [array, entry] of overviewUse) {
+    if (page && entry.page !== page) continue;
+    overviewUse.delete(array);
+    overviewBytes -= (array as Uint8Array).byteLength;
+    entry.page.overview = undefined;
+  }
+  if (page) page.overview = undefined;
+}
+
+/**
+ * `samples` of `window` at outWidth × outHeight from an overview (the page's, or
+ * one being read, whose rows past its data are not read yet), which must have
+ * at least that detail: each output pixel averages the overview pixels whose
+ * centres fall in it, or, for pages whose values cannot be averaged, takes the
+ * one nearest its centre. Undefined if the overview lacks one of the samples.
+ */
+export function readOverview(
+  page: Page,
+  overview: Overview,
+  window: PixelWindow,
+  outWidth: number,
+  outHeight: number,
+  samples: readonly number[],
+): Sample[] | undefined {
+  const planes = samples.map((s) => overview.data.get(s));
+  if (planes.some((p) => !p)) {
+    return undefined;
+  }
+  for (const plane of planes) {
+    // Recently used: kept longest.
+    const entry = overviewUse.get(plane!);
+    if (entry) {
+      overviewUse.delete(plane!);
+      overviewUse.set(plane!, entry);
+    }
+  }
+  const [x0, y0, x1, y1] = window;
+  const { width: ow, height: oh } = overview;
+  const fx = ow / page.info.width;
+  const fy = oh / page.info.height;
+  const n = outWidth * outHeight;
+  const out = samples.map(() => new Float32Array(n));
+  const first = planes[0]!;
+  const available = first.length;
+  const noData = page.noDataValue;
+
+  if (!page.info.averaged) {
+    out.forEach((plane) => plane.fill(NaN));
+    const cols = Int32Array.from({ length: outWidth }, (_, i) => Math.min(ow - 1, Math.floor((x0 + ((i + 0.5) * (x1 - x0)) / outWidth) * fx)));
+    for (let j = 0; j < outHeight; j++) {
+      const row = Math.min(oh - 1, Math.floor((y0 + ((j + 0.5) * (y1 - y0)) / outHeight) * fy)) * ow;
+      for (let i = 0; i < outWidth; i++) {
+        const p = row + cols[i];
+        if (p >= available) continue;
+        for (let s = 0; s < planes.length; s++) out[s][j * outWidth + i] = planes[s]![p];
+      }
+    }
+    return out;
+  }
+
+  // The output pixel of each overview column and row whose centre is in the window (-1 if none).
+  const at = (start: number, end: number, scale: number, size: number, cells: number) => {
+    const from = Math.max(0, Math.floor(start * scale));
+    const to = Math.min(size, Math.ceil(end * scale));
+    const map = new Int32Array(Math.max(0, to - from));
+    for (let k = from; k < to; k++) {
+      const centre = (k + 0.5) / scale;
+      map[k - from] = centre >= start && centre < end ? Math.min(cells - 1, Math.floor(((centre - start) * cells) / (end - start))) : -1;
+    }
+    return { first: from, map };
+  };
+  const cols = at(x0, x1, fx, ow, outWidth);
+  const rows = at(y0, y1, fy, oh, outHeight);
+  const counts = new Uint32Array(n);
+  for (let r = 0; r < rows.map.length; r++) {
+    const oy = rows.map[r];
+    if (oy < 0) continue;
+    const base = (rows.first + r) * ow + cols.first;
+    if (base >= available) break;
+    for (let c = 0; c < cols.map.length; c++) {
+      const ox = cols.map[c];
+      const p = base + c;
+      const v = first[p];
+      if (ox < 0 || v !== v || v === noData) continue;
+      const o = oy * outWidth + ox;
+      counts[o]++;
+      out[0][o] += v;
+      for (let s = 1; s < planes.length; s++) out[s][o] += planes[s]![p];
+    }
+  }
+  for (let o = 0; o < n; o++) {
+    const c = counts[o];
+    for (let s = 0; s < out.length; s++) out[s][o] = c ? out[s][o] / c : NaN;
+  }
+  return out;
 }
 
 /** Contiguous runs of tile indices [start, end) that contain at least one of the coordinates. */
