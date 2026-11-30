@@ -168,7 +168,8 @@ async function test(name, fn) {
     console.log(`  ✓ ${name}`);
   } catch (error) {
     failures++;
-    console.log(`  ✗ ${name}\n    ${error.stack.split('\n').slice(0, 3).join('\n    ')}`);
+    // Decoders can throw other things than errors (pako throws its message).
+    console.log(`  ✗ ${name}\n    ${String(error?.stack ?? error).split('\n').slice(0, 3).join('\n    ')}`);
   }
 }
 
@@ -868,12 +869,21 @@ await test('pages with small pyramid levels need no overview', () =>
 console.log('Decoder threads');
 
 await test('averaging: each output pixel is the mean of the pixels it covers, across block edges', async () => {
-  for (const name of ['rgb8_tiled_lzw_pred.tif', 'xy_rgb_large.tif', 'rgb8_planar_separate.tif', 'float32_nan_zstd_pred.tif']) {
+  for (const [name, samples] of [
+    ['rgb8_tiled_lzw_pred.tif'],
+    ['xy_rgb_large.tif'],
+    ['rgb8_planar_separate.tif'],
+    ['float32_nan_zstd_pred.tif'],
+    // Separate planes, compressed: a tile's planes are decoded (and summed) together.
+    ['planar_u16_lzw_nodata.tif', [0, 1, 2, 3]],
+    ['planar_u16_lzw_nodata.tif', [3, 0, 2]],
+    ['planar_f32_strips_nan.tif'],
+  ]) {
     await withFixture(name, async (tiff) => {
       const page = tiff.pages[0];
       const image = page.images[0];
       const { width, height } = page.info;
-      const full = await lib.readRegion(page, image, [0, 0, width, height], width, height);
+      const full = await lib.readRegion(page, image, [0, 0, width, height], width, height, {}, samples);
       const integers = page.info.sampleFormatCode !== 3;
       // In place (fewer than 4 pixels per output pixel), and block by block.
       for (const [x0, y0, x1, y1, ow, oh] of [
@@ -881,24 +891,32 @@ await test('averaging: each output pixel is the mean of the pixels it covers, ac
         [7, 5, width - 3, height - 9, 37, 23],
         [0, 0, width, height, Math.round(width / 6.3), Math.round(height / 5.1)],
       ]) {
-        const region = await lib.readRegion(page, image, [x0, y0, x1, y1], ow, oh);
+        const region = await lib.readRegion(page, image, [x0, y0, x1, y1], ow, oh, {}, samples);
         for (let s = 0; s < full.data.length; s++) {
           const sums = new Float64Array(ow * oh);
+          const magnitudes = new Float64Array(ow * oh);
           const counts = new Uint32Array(ow * oh);
           for (let y = y0; y < y1; y++) {
             const oy = Math.min(oh - 1, Math.floor(((y - y0) * oh) / (y1 - y0)));
             for (let x = x0; x < x1; x++) {
-              if (Number.isNaN(full.data[0][y * width + x])) continue;
+              // Pixels whose first sample is NaN or NoData are left out.
+              const first = full.data[0][y * width + x];
+              if (Number.isNaN(first) || first === page.noDataSample) continue;
               const o = oy * ow + Math.min(ow - 1, Math.floor(((x - x0) * ow) / (x1 - x0)));
               sums[o] += full.data[s][y * width + x];
+              magnitudes[o] += Math.abs(full.data[s][y * width + x]);
               counts[o]++;
             }
           }
           for (let o = 0; o < ow * oh; o++) {
             const want = counts[o] ? Math.fround(sums[o] / counts[o]) : NaN;
             const got = region.data[s][o];
-            const close = integers ? Object.is(got, want) : Object.is(got, want) || Math.abs(got - want) <= 1e-6 * Math.abs(want);
-            assert.ok(close, `${name} [${x0}, ${y0}, ${x1}, ${y1}] -> ${ow} x ${oh}, sample ${s}, pixel ${o}: ${got}, want ${want}`);
+            // Floating point values are added up in single precision: within its rounding
+            // of the size of the values (their mean can be much smaller, where signs differ).
+            const close = integers
+              ? Object.is(got, want)
+              : Object.is(got, want) || Math.abs(got - want) <= 4e-6 * (magnitudes[o] / counts[o]);
+            assert.ok(close, `${name} ${samples ?? ''} [${x0}, ${y0}, ${x1}, ${y1}] -> ${ow} x ${oh}, sample ${s}, pixel ${o}: ${got}, want ${want}`);
           }
         }
       }
@@ -945,11 +963,12 @@ await test('every compression decodes the same from what a thread is sent', asyn
   // summed there when asked.
   const threads = {
     async decode(task) {
-      const { spec, buffer, reduction, sums } = structuredClone({ spec: task.spec, buffer: task.buffer, reduction: task.reduction, sums: task.sums });
+      const { spec, buffers, reduction, sums } = structuredClone({ spec: task.spec, buffers: task.buffers, reduction: task.reduction, sums: task.sums });
       sent.add(spec.compression);
       const decoder = await lib.createBlockDecoder(spec);
-      const data = await (reduction === 1 ? decoder.decode(buffer) : decoder.decodeScaled(buffer, reduction));
-      return { data, sums: sums && lib.sumBlock(sums, [data]) };
+      const data = [];
+      for (const buffer of buffers) data.push(await (reduction === 1 ? decoder.decode(buffer) : decoder.decodeScaled(buffer, reduction)));
+      return { data, sums: sums && lib.sumBlock(sums, data) };
     },
   };
   try {
@@ -971,9 +990,9 @@ await test('every compression decodes the same from what a thread is sent', asyn
 
 /**
  * Stand-ins for decoder threads in Node, which DecodePool starts as workers:
- * each decodes what it is sent (a structured clone) as a thread does. They
- * start after `readyAfter` ms (or at once), and fail (an error event, as a
- * crash) once they have had `failAfter` blocks.
+ * each decodes (and sums) what it is sent (a structured clone) as a thread does.
+ * They start after `readyAfter` ms (or at once), and fail (an error event, as a
+ * crash) once they have had `failAfter` tasks.
  */
 function fakeThreads({ failAfter = Infinity, readyAfter = 0 } = {}) {
   const started = [];
@@ -990,18 +1009,20 @@ function fakeThreads({ failAfter = Infinity, readyAfter = 0 } = {}) {
       if (!this.terminated) this.onmessage?.({ data });
     }
     postMessage(message) {
-      const { type, id, spec, buffer, reduction, sums } = structuredClone(message);
+      const { type, id, spec, buffers, reduction, sums } = structuredClone(message);
       if (type !== 'decode') return;
       if (++this.blocks > failAfter) {
         setTimeout(() => this.terminated || this.onerror?.({ preventDefault() {} }), 1);
         return;
       }
       if (sums) this.summed = (this.summed ?? 0) + 1;
+      if (sums && buffers.length > 1) this.summedTogether = (this.summedTogether ?? 0) + 1;
       (async () => {
         try {
           const decoder = await lib.createBlockDecoder(spec);
-          const data = await (reduction === 1 ? decoder.decode(buffer) : decoder.decodeScaled(buffer, reduction));
-          this.reply({ type: 'decoded', id, data, sums: sums && lib.sumBlock(sums, [data]) });
+          const data = [];
+          for (const buffer of buffers) data.push(await (reduction === 1 ? decoder.decode(buffer) : decoder.decodeScaled(buffer, reduction)));
+          this.reply({ type: 'decoded', id, data, sums: sums && lib.sumBlock(sums, data) });
         } catch (error) {
           this.reply({ type: 'failed', id, message: error.message });
         }
@@ -1036,23 +1057,33 @@ await test('a region averages to the same values, whichever blocks are summed on
     async decode(task, here) {
       const data = await here();
       odd = !odd;
-      return { data, sums: task.sums && odd ? lib.sumBlock(structuredClone(task.sums), [data]) : undefined };
+      return { data, sums: task.sums && odd ? lib.sumBlock(structuredClone(task.sums), data) : undefined };
     },
   };
-  for (const name of ['overview_f32.tif', 'float32_nan_zstd_pred.tif', 'xy_rgb_large.tif', 'jpeg2000_gray16.tif']) {
+  for (const [name, sampleSets = [undefined]] of [
+    ['overview_f32.tif'],
+    ['float32_nan_zstd_pred.tif'],
+    ['xy_rgb_large.tif'],
+    ['jpeg2000_gray16.tif'],
+    ['planar_u16_lzw_nodata.tif', [[0, 1, 2, 3], [3, 0, 2], [1]]],
+    ['planar_f32_strips_nan.tif'],
+    ['planar_sparse_u16.tif'],
+  ]) {
     const reads = async () => {
       const tiff = await openFixture(name);
       try {
         const page = tiff.pages[0];
         const { width, height } = page.info;
         const out = [];
-        for (const [window, ow, oh] of [
-          [[0, 0, width, height], Math.round(width / 4.3), Math.round(height / 4.7)],
-          [[13, 7, width - 5, height - 11], 29, 17],
-        ]) {
-          const { image, window: levelWindow } = lib.chooseLevel(page, window, ow);
-          const region = await lib.readRegion(page, image, levelWindow, ow, oh);
-          out.push(...region.data.map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength)));
+        for (const samples of sampleSets) {
+          for (const [window, ow, oh] of [
+            [[0, 0, width, height], Math.round(width / 4.3), Math.round(height / 4.7)],
+            [[13, 7, width - 5, height - 11], 29, 17],
+          ]) {
+            const { image, window: levelWindow } = lib.chooseLevel(page, window, ow);
+            const region = await lib.readRegion(page, image, levelWindow, ow, oh, {}, samples);
+            out.push(...region.data.map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength)));
+          }
         }
         return out;
       } finally {
@@ -1070,15 +1101,46 @@ await test('a region averages to the same values, whichever blocks are summed on
   }
 });
 
+await test('a plane never written (sparse files) reads as zero, also where the planes of a tile are decoded together', async () => {
+  const read = async (threads) => {
+    const tiff = await openFixture('planar_sparse_u16.tif');
+    lib.setDecodeThreads(threads);
+    try {
+      const page = tiff.pages[0];
+      const image = page.images[0];
+      // Averaged (the planes of each tile summed on a thread, but for that one), then at full size.
+      const region = await lib.readRegion(page, image, [0, 0, 256, 192], 32, 24);
+      const tile = await lib.readRegion(page, image, [64, 64, 128, 128], 64, 64);
+      return { region: region.data, tile: tile.data };
+    } finally {
+      lib.setDecodeThreads(undefined);
+      await tiff.close();
+    }
+  };
+  const summing = {
+    async decode(task, here) {
+      const data = await here();
+      return { data, sums: task.sums && lib.sumBlock(structuredClone(task.sums), data) };
+    },
+  };
+  const here = await read(undefined);
+  const elsewhere = await read(summing);
+  assert.ok(here.tile[1].every((v) => v === 0), 'the plane never written is zero');
+  assert.ok(here.tile[0].every((v) => v > 0) && here.tile[2].every((v) => v > 0), 'the other planes of the tile are as written');
+  assert.deepEqual(elsewhere, here);
+});
+
 await test('blocks go to the decoder threads, and come back the same', async () => {
-  for (const name of ['rgb8_tiled_lzw_pred.tif', 'jpeg2000_rgb.tif', 'overview_f32.tif']) {
+  for (const name of ['rgb8_tiled_lzw_pred.tif', 'jpeg2000_rgb.tif', 'overview_f32.tif', 'planar_f32_strips_nan.tif']) {
     const { FakeThread, started } = fakeThreads();
     assert.deepEqual(await readWithPool(name, FakeThread, 3), await readAll(name), name);
     assert.equal(started.length, 3, `${name}: threads started`);
     const blocks = started.map((t) => t.blocks);
     assert.ok(name === 'overview_f32.tif' ? blocks.every((n) => n > 0) : blocks.some((n) => n > 0), `${name}: blocks per thread ${blocks}`);
-    // Views of a sixth of their size: the threads make the blocks' sums (JPEG 2000 is decoded small instead).
+    // Views of a sixth of their size or less: the threads make the blocks' sums (JPEG 2000 is decoded small instead).
     if (name !== 'jpeg2000_rgb.tif') assert.ok(started.some((t) => t.summed > 0), `${name}: no block summed on a thread`);
+    // Separate planes: those of a tile are decoded and summed together.
+    if (name === 'planar_f32_strips_nan.tif') assert.ok(started.some((t) => t.summedTogether > 0), `${name}: no planes summed together`);
   }
   // Threads that take a while to start: blocks are decoded here meanwhile.
   const { FakeThread } = fakeThreads({ readyAfter: 20 });

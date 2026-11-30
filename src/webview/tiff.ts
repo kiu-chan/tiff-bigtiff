@@ -5,6 +5,7 @@ import { colormapLut, type ColormapName } from '../shared/colormaps';
 import { colorSamples, validBands, viewModel } from '../shared/display';
 import {
   AVERAGE_LIMIT,
+  type ByteRange,
   type ChannelStats,
   type ColorModel,
   type FileInfo,
@@ -1642,30 +1643,30 @@ function decoderFor(image: GeoTIFFImage): Promise<ImageDecoding> {
   return decoder;
 }
 
-/** A block for a decoder thread. */
+/** Blocks for a decoder thread: a tile or strip, or the planes of several samples of one (separate planes). */
 export interface DecodeTask {
   /** The image (see ImageDecoding), whose decoder `spec` makes. */
   key: string;
   spec: DecoderSpec;
-  /** The compressed block; copied to the thread, so that it can still be decoded here. */
-  buffer: ArrayBuffer;
+  /** The compressed blocks; copied to the thread, so that they can still be decoded here. */
+  buffers: ArrayBuffer[];
   reduction: number;
-  /** Urgency (lower first) among the blocks waiting for a thread. */
+  /** Urgency (lower first) among the tasks waiting for a thread. */
   priority: () => number;
-  /** The block's sums for a region, to make once it is decoded. */
+  /** The blocks' sums for a region, to make once they are decoded. */
   sums?: SumRequest;
 }
 
-/** A decoded block, and its sums if they were asked for and made with it. */
-export interface DecodedBlock {
-  data: ArrayBufferLike;
+/** Decoded blocks, one per compressed block, and their sums if they were asked for and made with them. */
+export interface DecodedBlocks {
+  data: ArrayBufferLike[];
   sums?: BlockSums;
 }
 
 /** Decoder threads (see pool.ts). */
 export interface DecodeThreads {
-  /** Decodes a block on a thread, or with `here` (this thread's decoder, without sums) when none can take it. */
-  decode(task: DecodeTask, here: () => Promise<ArrayBufferLike>): Promise<DecodedBlock>;
+  /** Decodes blocks on a thread, or with `here` (this thread's decoder, without sums) when none can take them. */
+  decode(task: DecodeTask, here: () => Promise<ArrayBufferLike[]>): Promise<DecodedBlocks>;
 }
 
 let decodeThreads: DecodeThreads | undefined;
@@ -1675,23 +1676,32 @@ export function setDecodeThreads(threads: DecodeThreads | undefined): void {
   decodeThreads = threads;
 }
 
-/** Larger compressed blocks (huge strips) are decoded here: a copy for a thread would hold one twice. */
+/** Larger compressed blocks (huge strips) are decoded here: a copy for a thread would hold them twice. */
 const MAX_THREAD_BLOCK_BYTES = 128 * 1024 * 1024;
 
-/** Decodes a block of an image, on a decoder thread if there are any, which then makes the block's `sums` too. */
-async function decodeBlock(
+/**
+ * Decodes blocks of an image (a tile or strip, or the planes of several samples
+ * of one), on a decoder thread if there are any, which then makes their `sums` too.
+ */
+async function decodeBlocks(
   decoding: ImageDecoding,
-  buffer: ArrayBufferLike,
+  buffers: ArrayBufferLike[],
   reduction: number,
   priority: () => number,
   sums?: SumRequest,
-): Promise<DecodedBlock> {
-  const here = () => (reduction === 1 ? decoding.local.decode(buffer) : decoding.local.decodeScaled(buffer, reduction));
+): Promise<DecodedBlocks> {
+  const here = () =>
+    Promise.all(buffers.map((buffer) => (reduction === 1 ? decoding.local.decode(buffer) : decoding.local.decodeScaled(buffer, reduction))));
   // Uncompressed blocks need no decoding; empty ones (never written) neither.
-  if (!decodeThreads || decoding.spec.compression === 1 || buffer.byteLength === 0 || buffer.byteLength > MAX_THREAD_BLOCK_BYTES) {
+  if (
+    !decodeThreads ||
+    decoding.spec.compression === 1 ||
+    buffers.some((buffer) => buffer.byteLength === 0) ||
+    buffers.reduce((bytes, buffer) => bytes + buffer.byteLength, 0) > MAX_THREAD_BLOCK_BYTES
+  ) {
     return { data: await here() };
   }
-  return decodeThreads.decode({ key: decoding.key, spec: decoding.spec, buffer: buffer as ArrayBuffer, reduction, priority, sums }, here);
+  return decodeThreads.decode({ key: decoding.key, spec: decoding.spec, buffers: buffers as ArrayBuffer[], reduction, priority, sums }, here);
 }
 
 /**
@@ -1791,85 +1801,155 @@ async function decodeWide(
   return decode(data);
 }
 
-/**
- * Decodes one tile or strip (one sample plane when planar), optionally at
- * 1/`reduction` of its size. Recently decoded tiles come from a cache. If the
- * block is decoded on a decoder thread for this call, the thread makes its
- * `sums` too (see readRegion); otherwise they are left to the caller.
- */
-async function readTile(
-  image: GeoTIFFImage,
-  tx: number,
-  ty: number,
-  sample: number,
-  reduction: number,
-  priority: () => number = () => 0,
-  sums?: SumRequest,
-): Promise<DecodedBlock> {
-  const key = `${imageId(image)}/${tx}/${ty}/${sample}/${reduction}`;
+function tileKey(image: GeoTIFFImage, tx: number, ty: number, sample: number, reduction: number): string {
+  return `${imageId(image)}/${tx}/${ty}/${sample}/${reduction}`;
+}
+
+/** A decoded block from the cache, if it is there. */
+function cachedTile(key: string): ArrayBufferLike | undefined {
   const cached = tileCache.get(key);
   if (cached) {
     tileCache.delete(key);
     tileCache.set(key, cached);
-    return { data: cached };
+    return cached;
   }
-  if (largeBlock?.key === key) {
-    return { data: largeBlock.data };
+  return largeBlock?.key === key ? largeBlock.data : undefined;
+}
+
+/** Keeps a decoded block in the cache. */
+function keepTile(key: string, data: ArrayBufferLike): void {
+  if (data.byteLength > LARGE_BLOCK_BYTES) {
+    largeBlock = { key, data };
+  } else if (!tileCache.has(key)) {
+    tileCache.set(key, data);
+    tileCacheBytes += data.byteLength;
+    for (const [oldKey, oldData] of tileCache) {
+      if (tileCacheBytes <= TILE_CACHE_BYTES) break;
+      tileCache.delete(oldKey);
+      tileCacheBytes -= oldData.byteLength;
+    }
   }
-  let pending = tilesDecoding.get(key);
-  let own: Promise<DecodedBlock> | undefined;
-  if (!pending) {
+}
+
+/**
+ * Decodes the blocks of `samples` of a tile or strip: the one block, or one per
+ * sample when samples are in separate planes; optionally at 1/`reduction` of
+ * their size. Recently decoded blocks come from a cache, and blocks being
+ * decoded for another read are waited for. Blocks decoded on a decoder thread
+ * for this call come with their `sums` when asked for (see readRegion); the
+ * planes of several samples are then decoded together, on one thread, which
+ * sums them all. Otherwise the sums are left to the caller.
+ */
+async function readTiles(
+  image: GeoTIFFImage,
+  tx: number,
+  ty: number,
+  samples: number[],
+  reduction: number,
+  priority: () => number = () => 0,
+  sums?: SumRequest,
+): Promise<DecodedBlocks> {
+  const keys = samples.map((sample) => tileKey(image, tx, ty, sample, reduction));
+  if (keys.length > 1) {
+    // Together only if none of the planes is decoded yet, or being decoded for another read.
+    const together =
+      sums && new Set(keys).size === keys.length && keys.every((key) => !tileCache.has(key) && largeBlock?.key !== key && !tilesDecoding.has(key));
+    if (!together) {
+      const blocks = await Promise.all(samples.map((sample) => readTiles(image, tx, ty, [sample], reduction, priority)));
+      return { data: blocks.map((block) => block.data[0]) };
+    }
+  } else {
+    const cached = cachedTile(keys[0]);
+    if (cached) return { data: [cached] };
+  }
+  const joined = keys.length === 1 ? tilesDecoding.get(keys[0]) : undefined;
+  let own: Promise<DecodedBlocks> | undefined;
+  let pending: Promise<ArrayBufferLike>[];
+  if (joined) {
+    pending = [joined];
+  } else {
     // Parts of uncompressed strips need no decoding: they are not held back by
     // the limit on decodes in flight, so that a batch of them is one round trip.
     const limited = !choppedImages.has(image);
     own = (async () => {
       if (limited) await acquireTileRead(priority);
       try {
-        const decoding = await decoderFor(image);
-        let made: BlockSums | undefined;
-        const decode = async (buffer: ArrayBufferLike) => {
-          const block = await decodeBlock(decoding, buffer, reduction, priority, sums);
-          made = block.sums;
-          return block.data;
-        };
-        let data: ArrayBufferLike;
-        if (reduction !== 1) {
-          data = await decode(await readTileBytes(image, tx, ty, sample));
-        } else if (isWide(image)) {
-          data = await decodeWide(image, ty, await readTileBytes(image, tx, ty, sample), decode);
-        } else {
-          // geotiff.js reads the block, and unpacks samples of unusual sizes (e.g. 12 bits) once decoded.
-          data = (await image.getTileOrStrip(tx, ty, sample, { decode } as never)).data;
-        }
-        return { data, sums: made };
+        return await (keys.length > 1
+          ? decodeTogether(image, tx, ty, samples, reduction, priority, sums!)
+          : decodeTile(image, tx, ty, samples[0], reduction, priority, sums));
       } finally {
         if (limited) releaseTileRead();
       }
     })();
-    pending = own.then((block) => block.data);
-    tilesDecoding.set(key, pending);
+    pending = keys.map((key, i) => {
+      const block = own!.then((decoded) => decoded.data[i]);
+      tilesDecoding.set(key, block);
+      return block;
+    });
   }
   try {
-    const data = await pending;
-    if (data.byteLength > LARGE_BLOCK_BYTES) {
-      largeBlock = { key, data };
-    } else if (!tileCache.has(key)) {
-      tileCache.set(key, data);
-      tileCacheBytes += data.byteLength;
-      for (const [oldKey, oldData] of tileCache) {
-        if (tileCacheBytes <= TILE_CACHE_BYTES) break;
-        tileCache.delete(oldKey);
-        tileCacheBytes -= oldData.byteLength;
-      }
-    }
+    const data = await Promise.all(pending);
+    keys.forEach((key, i) => keepTile(key, data[i]));
     return own ? { data, sums: (await own).sums } : { data };
   } finally {
-    tilesDecoding.delete(key);
+    for (const key of keys) tilesDecoding.delete(key);
   }
 }
 
-/** The compressed bytes of a tile (what geotiff.js' getTileOrStrip reads before decoding). */
-async function readTileBytes(image: GeoTIFFImage, tx: number, ty: number, sample: number): Promise<ArrayBuffer> {
+/** Decodes one tile or strip, or the plane of one sample of it (see readTiles). */
+async function decodeTile(
+  image: GeoTIFFImage,
+  tx: number,
+  ty: number,
+  sample: number,
+  reduction: number,
+  priority: () => number,
+  sums?: SumRequest,
+): Promise<DecodedBlocks> {
+  const decoding = await decoderFor(image);
+  let made: BlockSums | undefined;
+  const decode = async (buffer: ArrayBufferLike) => {
+    const block = await decodeBlocks(decoding, [buffer], reduction, priority, sums);
+    made = block.sums;
+    return block.data[0];
+  };
+  let data: ArrayBufferLike;
+  if (reduction !== 1) {
+    data = await decode(await readTileBytes(image, tx, ty, sample));
+  } else if (isWide(image)) {
+    data = await decodeWide(image, ty, await readTileBytes(image, tx, ty, sample), decode);
+  } else {
+    // geotiff.js reads the block, and unpacks samples of unusual sizes (e.g. 12 bits) once decoded.
+    data = (await image.getTileOrStrip(tx, ty, sample, { decode } as never)).data;
+  }
+  return { data: [data], sums: made };
+}
+
+/**
+ * Decodes the planes of several samples of a tile (separate planes) together:
+ * on one decoder thread, which makes their sums. Only for images whose decoded
+ * values geotiff.js leaves as they are (see unpackedAfterDecoding).
+ */
+async function decodeTogether(
+  image: GeoTIFFImage,
+  tx: number,
+  ty: number,
+  samples: number[],
+  reduction: number,
+  priority: () => number,
+  sums: SumRequest,
+): Promise<DecodedBlocks> {
+  const ranges = await Promise.all(samples.map((sample) => tileRange(image, tx, ty, sample)));
+  if (ranges.some((range) => range.length === 0)) {
+    // Blocks never written (sparse files) read as geotiff.js reads them; the caller sums them.
+    const blocks = await Promise.all(samples.map((sample) => decodeTile(image, tx, ty, sample, reduction, priority)));
+    return { data: blocks.map((block) => block.data[0]) };
+  }
+  return decodeBlocks(await decoderFor(image), await fetchRanges(image, ranges), reduction, priority, sums);
+}
+
+/** Where the compressed bytes of a tile are in the file (the plane of `sample`, when samples are in separate planes). */
+async function tileRange(image: GeoTIFFImage, tx: number, ty: number, sample: number): Promise<ByteRange> {
   const perRow = Math.ceil(image.getWidth() / image.getTileWidth());
   const perColumn = Math.ceil(image.getHeight() / image.getTileHeight());
   const index = (image.planarConfiguration === 2 ? sample * perRow * perColumn : 0) + ty * perRow + tx;
@@ -1877,8 +1957,16 @@ async function readTileBytes(image: GeoTIFFImage, tx: number, ty: number, sample
   const offsets = image.isTiled ? 'TileOffsets' : 'StripOffsets';
   const counts = image.isTiled ? 'TileByteCounts' : 'StripByteCounts';
   const [offset, length] = (await Promise.all([fd.loadValueIndexed(offsets, index), fd.loadValueIndexed(counts, index)])).map(Number);
-  const source = (image as unknown as { source: { fetch(ranges: { offset: number; length: number }[]): Promise<ArrayBuffer[]> } }).source;
-  return (await source.fetch([{ offset, length }]))[0];
+  return { offset, length };
+}
+
+function fetchRanges(image: GeoTIFFImage, ranges: ByteRange[]): Promise<ArrayBuffer[]> {
+  return (image as unknown as { source: { fetch(ranges: ByteRange[]): Promise<ArrayBuffer[]> } }).source.fetch(ranges);
+}
+
+/** The compressed bytes of a tile (what geotiff.js' getTileOrStrip reads before decoding). */
+async function readTileBytes(image: GeoTIFFImage, tx: number, ty: number, sample: number): Promise<ArrayBuffer> {
+  return (await fetchRanges(image, [await tileRange(image, tx, ty, sample)]))[0];
 }
 
 /**
@@ -1958,15 +2046,14 @@ export async function readRegion(
   const half = reduction >> 1;
   const rtw = tw / reduction;
   const planar = image.planarConfiguration;
-  // Averaging: decoder threads make the sums of the compressed blocks they decode,
-  // when each output pixel averages several pixels of a block (adding the sums is
-  // then little work); not where a pixel's samples are in several blocks, or
-  // geotiff.js unpacks the decoded values. The region's sums are the same either
-  // way (see processTile), and whether threads are on or off.
+  // Averaging: decoder threads make the sums of the compressed blocks they decode
+  // (the planes of a tile's samples together, when they are separate), when each
+  // output pixel averages several pixels of a block (adding the sums is then
+  // little work); not where geotiff.js unpacks the decoded values. The region's
+  // sums are the same either way (see processTile), and whether threads are on or off.
   const sumOnThreads =
     average &&
     ww * wh >= BLOCKWISE_FACTOR * reduction * reduction * ow * oh &&
-    planar === 1 &&
     !unpackedAfterDecoding(image) &&
     (await decoderFor(image)).spec.compression !== 1;
   const tileBytes = (tw * th * image.getBytesPerPixel()) / (reduction * reduction);
@@ -2162,15 +2249,7 @@ export async function readRegion(
   const startBatch = (i: number) => {
     const batch = blocks.slice(i, i + batchSize);
     const decoded = batch.map(([tx, ty]) =>
-      planar === 1
-        ? readTile(image, tx, ty, 0, reduction, options.priority, sumOnThreads ? sumRequest(tx, ty) : undefined).then((block) => ({
-            buffers: [block.data],
-            sums: block.sums,
-          }))
-        : Promise.all(samples.map((sample) => readTile(image, tx, ty, sample, reduction, options.priority))).then((blocks) => ({
-            buffers: blocks.map((block) => block.data),
-            sums: undefined,
-          })),
+      readTiles(image, tx, ty, planar === 1 ? [0] : samples, reduction, options.priority, sumOnThreads ? sumRequest(tx, ty) : undefined),
     );
     decoded.forEach((p) => p.catch(() => undefined)); // failures surface where awaited, below
     return { batch, decoded };
@@ -2190,7 +2269,7 @@ export async function readRegion(
     next = i + batchSize < blocks.length ? startBatch(i + batchSize) : undefined;
     for (let k = 0; k < batch.length; k++) {
       const block = await decoded[k];
-      processTile(batch[k][0], batch[k][1], block.buffers, block.sums);
+      processTile(batch[k][0], batch[k][1], block.data, block.sums);
       options.onProgress?.(++done, total);
     }
     const fullRows = Math.floor(Math.min(blocks.length, i + batchSize) / tileCols.length);
@@ -2217,11 +2296,8 @@ export async function readPixel(page: Page, x: number, y: number): Promise<numbe
   const pixel = (y - ty * th) * tw + (x - tx * tw);
   // The pointer readout goes ahead of rendering work.
   const urgent = () => -1;
-  if (image.planarConfiguration === 2) {
-    return Promise.all(layout.map(async (sample, s) => sampleAt(sample, (await readTile(image, tx, ty, s, 1, urgent)).data, pixel)));
-  }
-  const buffer = (await readTile(image, tx, ty, 0, 1, urgent)).data;
-  return layout.map((sample) => sampleAt(sample, buffer, pixel));
+  const { data } = await readTiles(image, tx, ty, image.planarConfiguration === 2 ? layout.map((_, s) => s) : [0], 1, urgent);
+  return layout.map((sample, s) => sampleAt(sample, data.length === 1 ? data[0] : data[s], pixel));
 }
 
 // ---------------------------------------------------------------------------

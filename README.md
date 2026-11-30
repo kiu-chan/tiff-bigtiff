@@ -93,7 +93,7 @@ Set the version in `package.json` and write its section in `CHANGELOG.md`, then 
 - `src/webview/main.ts`: the viewer UI: canvas, zoom/pan, the display tile pyramid, info panel.
 - `src/webview/worker.ts`: a Web Worker that parses and decodes the TIFF with [geotiff.js](https://github.com/geotiffjs/geotiff.js), using a block-cached byte-range source (`messageSource.ts`).
 - `src/webview/tiff.ts`: page/pyramid discovery, chunked region reading with box-filter or nearest-neighbour downsampling, statistics, colour conversion, and georeferencing.
-- `src/webview/pool.ts`: decoder threads: workers that the worker starts from its own script, which decode compressed tiles on other cores, and sum them for the region being read, while it reads the file and adds up the sums.
+- `src/webview/pool.ts`: decoder threads: workers that the worker starts from its own script, which decode compressed tiles on other cores (the bands of a tile together, where bands are stored in separate planes), and sum them for the region being read, while it reads the file and adds up the sums.
 - `src/shared/display.ts`, `colormaps.ts`, `geo.ts`: what a page looks like with a choice of bands, contrast and colour map; colour maps; map coordinates.
 - `src/webview/ccitt.ts`: CCITT T.4 / T.6 fax decoder.
 - `src/webview/jpeg.ts`: JPEG tile decoding with the browser's native decoder, optionally at reduced size (geotiff.js' decoder as fallback).

@@ -368,6 +368,8 @@ await test('compressed tiles are decoded on several threads, the same as on one'
     'webp_rgb.tif',
     'jpeg2000_rgb.tif',
     'aperio_33003.tif',
+    // Separate planes: those of a tile are decoded and summed on one thread.
+    'planar_rgb8_lzw_large.tif',
   ]) {
     const shown = [];
     for (const parallelDecoding of [true, false]) {

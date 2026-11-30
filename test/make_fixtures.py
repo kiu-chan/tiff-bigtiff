@@ -224,6 +224,11 @@ tifffile.imwrite(path('uncompressed_u16.tif'), ((ux * 31 + uy * 17) % 65536).ast
 py, px = np.mgrid[0:1000, 0:1200]
 planes = np.stack([(px + py) % 256, (px * 3) % 256, (py * 5) % 256]).astype(np.uint8)
 tifffile.imwrite(path('uncompressed_planar.tif'), planes, photometric='rgb', planarconfig='separate')
+# Compressed planes, large enough that each pixel of the fitted view averages several.
+ly, lx = np.mgrid[0:1400, 0:2000]
+large_planes = np.stack([(lx // 4 + ly // 3) % 256, (lx * 7 // 10) % 256, (ly * 3 // 5 + lx // 9) % 256]).astype(np.uint8)
+tifffile.imwrite(path('planar_rgb8_lzw_large.tif'), large_planes, photometric='rgb', planarconfig='separate', tile=(256, 256),
+                 compression='lzw', predictor=2)
 # Several large strips (500 rows each).
 tifffile.imwrite(path('uncompressed_strips.tif'), np.moveaxis(planes, 0, -1), photometric='rgb', rowsperstrip=500)
 by, bx = np.mgrid[0:3000, 0:4000]
@@ -251,6 +256,32 @@ with tifffile.TiffWriter(path('subifd_pyramid.tif'), bigtiff=True) as tw:
 my, mx = np.mgrid[0:64, 0:80]
 multiband = np.stack([mx * (k + 1) * 100 + my * 7 for k in range(5)]).astype(np.uint16)
 tifffile.imwrite(path('multiband_u16.tif'), multiband, photometric='minisblack', planarconfig='separate')
+# Compressed bands in separate planes, as satellite products store them: the planes of a
+# tile are decoded and summed together. Pixels whose first band is NoData (0) or NaN are
+# left out of averages, whatever the other bands hold.
+qy, qx = np.mgrid[0:300, 0:340]
+bands_u16 = np.stack([(qx * (k + 3) + qy * (k + 1) * 5) % 60000 + 1 for k in range(4)]).astype(np.uint16)
+bands_u16[0, 40:90, 60:150] = 0
+tifffile.imwrite(path('planar_u16_lzw_nodata.tif'), bands_u16, photometric='minisblack', planarconfig='separate',
+                 tile=(64, 64), compression='lzw', predictor=2, extratags=[(42113, 's', 0, '0', True)])
+bands_f32 = np.stack([np.sin(qx / 17.0 + k) * np.cos(qy / 23.0) * (k + 1) * 100 for k in range(3)]).astype(np.float32)
+bands_f32[0, 100:180, 30:200] = np.nan
+bands_f32[2, 10:20, 300:330] = np.nan
+tifffile.imwrite(path('planar_f32_strips_nan.tif'), bands_f32, photometric='rgb', planarconfig='separate',
+                 rowsperstrip=16, compression='zlib', predictor=3)
+# A plane of a tile never written (sparse files: offset and byte count 0), which reads as
+# zero: green, in the second tile of the second row of tiles (pixels 64 to 127).
+zy, zx = np.mgrid[0:192, 0:256]
+sparse = np.stack([(zx * (k + 1) + zy * 3) % 5000 + 100 for k in range(3)]).astype(np.uint16)
+tifffile.imwrite(path('planar_sparse_u16.tif'), sparse, photometric='rgb', planarconfig='separate', tile=(64, 64),
+                 compression='zlib')
+with tifffile.TiffFile(path('planar_sparse_u16.tif'), mode='r+b') as tif:
+    tags = tif.pages[0].tags
+    hole = 1 * (3 * 4) + 1 * 4 + 1  # plane 1 of 3 x 4 tiles each, row 1, column 1
+    for name in ('TileOffsets', 'TileByteCounts'):
+        values = list(tags[name].value)
+        values[hole] = 0
+        tags[name].overwrite(values)
 # 16-bit RGB whose channels span different ranges.
 rgb16 = np.stack([1000 + mx * 10, 20000 + my * 100, 5000 + (mx + my) * 20], -1).astype(np.uint16)
 tifffile.imwrite(path('rgb16_ranges.tif'), rgb16, photometric='rgb')

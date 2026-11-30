@@ -1,10 +1,11 @@
 /**
  * Decoding on several cores. The viewer's worker (worker.ts) starts decoder
  * threads, workers that run its own script, and sends them compressed blocks
- * (tiles or strips) to decode, and to sum for the region they are read for
- * (sumBlock), while it reads the file and adds up what comes back. A thread
- * makes the same decoder as the worker would (createBlockDecoder), and the same
- * sums, so the values are those of doing it all on one thread, only sooner.
+ * (a tile or strip, or the planes of its samples when they are separate) to
+ * decode, and to sum for the region they are read for (sumBlock), while it
+ * reads the file and adds up what comes back. A thread makes the same decoder
+ * as the worker would (createBlockDecoder), and the same sums, so the values are
+ * those of doing it all on one thread, only sooner.
  */
 import { setJpeg2000Wasm } from './jpeg2000';
 import {
@@ -12,7 +13,7 @@ import {
   sumBlock,
   type BlockDecoder,
   type BlockSums,
-  type DecodedBlock,
+  type DecodedBlocks,
   type DecoderSpec,
   type DecodeTask,
   type DecodeThreads,
@@ -21,7 +22,7 @@ import {
 
 /** Name of the decoder threads, by which the worker script knows what it is to do. */
 const THREAD_NAME = 'tiff-decoder';
-/** Blocks sent to a thread at a time: one to decode, one to start on as soon as that is done. */
+/** Tasks sent to a thread at a time: one to decode, one to start on as soon as that is done. */
 const TASKS_PER_THREAD = 2;
 /** Threads are stopped after this long without work, and started again when there is some. */
 const IDLE_MS = 30_000;
@@ -29,14 +30,14 @@ const IDLE_MS = 30_000;
 const THREAD_DECODERS = 32;
 
 type ToThread =
-  | { type: 'decode'; id: number; key: string; spec: DecoderSpec; buffer: ArrayBuffer; reduction: number; sums?: SumRequest }
+  | { type: 'decode'; id: number; key: string; spec: DecoderSpec; buffers: ArrayBuffer[]; reduction: number; sums?: SumRequest }
   /** The JPEG 2000 decoder's WebAssembly, or why it could not be loaded. */
   | { type: 'wasm'; data: ArrayBuffer | null; message?: string };
 
 type FromThread =
   /** The thread has started: it takes blocks from now on. */
   | { type: 'ready' }
-  | { type: 'decoded'; id: number; data: ArrayBuffer; sums?: BlockSums }
+  | { type: 'decoded'; id: number; data: ArrayBuffer[]; sums?: BlockSums }
   | { type: 'failed'; id: number; message: string }
   /** Asks for the JPEG 2000 decoder's WebAssembly, the first time a block needs it. */
   | { type: 'wasm' };
@@ -50,7 +51,7 @@ export function isDecoderThread(): boolean {
 // A decoder thread
 // ---------------------------------------------------------------------------
 
-/** Runs this worker as a decoder thread: it decodes the blocks it is sent. */
+/** Runs this worker as a decoder thread: it decodes (and sums) the blocks it is sent. */
 export function serveDecoding(): void {
   const scope = self as unknown as {
     postMessage(message: FromThread, transfer?: Transferable[]): void;
@@ -82,24 +83,29 @@ export function serveDecoding(): void {
       }
       return;
     }
-    const { id, key, spec, buffer, reduction } = message;
-    let data: ArrayBuffer;
+    const { id, key, spec, buffers, reduction } = message;
+    const data: ArrayBuffer[] = [];
     try {
       const decoder = await decoderOf(key, spec);
-      data = (await (reduction === 1 ? decoder.decode(buffer) : decoder.decodeScaled(buffer, reduction))) as ArrayBuffer;
+      for (const buffer of buffers) {
+        data.push((await (reduction === 1 ? decoder.decode(buffer) : decoder.decodeScaled(buffer, reduction))) as ArrayBuffer);
+      }
     } catch (error) {
       scope.postMessage({ type: 'failed', id, message: error instanceof Error ? error.message : String(error) });
       return;
     }
     let sums: BlockSums | undefined;
     try {
-      sums = message.sums && sumBlock(message.sums, [data]);
+      sums = message.sums && sumBlock(message.sums, data);
     } catch {
       // Left to the worker, which reports what goes wrong.
     }
-    const transfer = sums ? [data, ...sums.sums.map((a) => a.buffer), sums.counts.buffer] : [data];
+    const transfer = new Set<ArrayBuffer>(data);
+    if (sums) {
+      for (const array of [...sums.sums, sums.counts]) transfer.add(array.buffer as ArrayBuffer);
+    }
     try {
-      scope.postMessage({ type: 'decoded', id, data, sums }, transfer);
+      scope.postMessage({ type: 'decoded', id, data, sums }, [...transfer]);
     } catch {
       // Not transferable (memory of a WebAssembly module, say): copied instead.
       scope.postMessage({ type: 'decoded', id, data, sums });
@@ -113,12 +119,12 @@ export function serveDecoding(): void {
 // ---------------------------------------------------------------------------
 
 interface Task extends DecodeTask {
-  here: () => Promise<ArrayBufferLike>;
-  resolve: (block: DecodedBlock) => void;
+  here: () => Promise<ArrayBufferLike[]>;
+  resolve: (blocks: DecodedBlocks) => void;
   reject: (error: unknown) => void;
 }
 
-/** Decodes a block on this thread (its sums are left to the caller). */
+/** Decodes a task's blocks on this thread (their sums are left to the caller). */
 function decodeHere(task: Task): void {
   try {
     task.here().then((data) => task.resolve({ data }), task.reject);
@@ -131,7 +137,7 @@ interface Thread {
   worker: Worker;
   /** It has started, and takes blocks. */
   ready: boolean;
-  /** Blocks sent to it and not answered yet, by id. */
+  /** Tasks sent to it and not answered yet, by id. */
   tasks: Map<number, Task>;
 }
 
@@ -143,7 +149,7 @@ interface Thread {
  */
 export class DecodePool implements DecodeThreads {
   private threads: Thread[] = [];
-  /** Blocks waiting for a thread; the most urgent goes first. */
+  /** Tasks waiting for a thread; the most urgent goes first. */
   private queue: Task[] = [];
   private nextId = 1;
   private url: string | undefined;
@@ -166,7 +172,7 @@ export class DecodePool implements DecodeThreads {
     this.turns.port1.onmessage = () => this.takeTurn();
   }
 
-  decode(task: DecodeTask, here: () => Promise<ArrayBufferLike>): Promise<DecodedBlock> {
+  decode(task: DecodeTask, here: () => Promise<ArrayBufferLike[]>): Promise<DecodedBlocks> {
     clearTimeout(this.idleTimer);
     this.trimmed = false;
     this.start();
@@ -269,10 +275,10 @@ export class DecodePool implements DecodeThreads {
 
   private send(thread: Thread, task: Task): void {
     const id = this.nextId++;
-    const { key, spec, buffer, reduction, sums } = task;
-    const message: ToThread = { type: 'decode', id, key, spec, buffer, reduction, sums };
+    const { key, spec, buffers, reduction, sums } = task;
+    const message: ToThread = { type: 'decode', id, key, spec, buffers, reduction, sums };
     try {
-      // Copied, not transferred: the block can still be decoded here if the thread fails.
+      // Copied, not transferred: the blocks can still be decoded here if the thread fails.
       thread.worker.postMessage(message);
     } catch {
       decodeHere(task);
