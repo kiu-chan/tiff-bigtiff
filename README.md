@@ -2,7 +2,7 @@
 
 View **TIFF** and **BigTIFF** images directly in VS Code, including files far larger than memory.
 
-Open any `.tif`, `.tiff`, `.btf`, `.tf8` or `.tf2` file and it opens in the viewer.
+Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file and it opens in the viewer.
 
 ![A 4096 × 4096 shaded relief map of synthetic terrain, stored as JPEG tiles with overviews, fitted to the window](images/screenshot-relief.jpg)
 

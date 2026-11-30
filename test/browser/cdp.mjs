@@ -110,6 +110,8 @@ export async function launch(binary, { width = 1000, height = 650 } = {}) {
   };
   return {
     logs,
+    /** Sends a DevTools Protocol command to the page. */
+    send: (method, params) => send(method, params),
     evaluate,
     waitFor,
     /** A PNG of the page. */

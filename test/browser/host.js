@@ -72,5 +72,7 @@
     });
   };
   window.TIFF_WORKER_URL = '/dist/webview/worker.js';
+  // Relative, on purpose: only the page can fetch it (in VS Code, a service worker of the
+  // page serves it); the decoder worker, started from a blob: URL, could not resolve it.
   window.TIFF_JPEG2000_URL = '/dist/webview/openjpeg.wasm';
 })();

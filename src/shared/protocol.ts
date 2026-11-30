@@ -187,13 +187,10 @@ export interface ViewStats {
 }
 
 export type MainToWorker =
-  | {
-      type: 'open';
-      fileSize: number;
-      /** Where the JPEG 2000 decoder's WebAssembly is, loaded when a file needs it. */
-      jpeg2000Url: string;
-    }
+  | { type: 'open'; fileSize: number }
   | { type: 'readResult'; id: number; data: ArrayBuffer[] }
+  /** The JPEG 2000 decoder's WebAssembly, or why it could not be loaded. */
+  | { type: 'wasm'; data: ArrayBuffer | null; message?: string }
   | { type: 'readError'; id: number; message: string }
   | {
       /**
@@ -214,6 +211,12 @@ export type MainToWorker =
 
 export type WorkerToMain =
   | { type: 'read'; id: number; ranges: ByteRange[] }
+  /**
+   * Asks for the JPEG 2000 decoder's WebAssembly, the first time a file needs it.
+   * The page fetches it: VS Code serves webview resources through a service
+   * worker, which does not answer the decoder worker's own requests.
+   */
+  | { type: 'wasm' }
   | { type: 'opened'; info: FileInfo }
   | { type: 'openError'; message: string }
   | { type: 'progress'; generation: number; id: string; done: number; total: number }

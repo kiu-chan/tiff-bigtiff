@@ -261,8 +261,7 @@ async function start(fileSize: number): Promise<void> {
     showMessage(`Could not start the decoder: ${String(error)}`);
     return;
   }
-  // Absolute: the worker runs from a blob: URL, against which nothing relative resolves.
-  postToWorker({ type: 'open', fileSize, jpeg2000Url: new URL(window.TIFF_JPEG2000_URL, location.href).href });
+  postToWorker({ type: 'open', fileSize });
 }
 
 function clearTiles(): void {
@@ -286,6 +285,18 @@ async function onWorkerMessage(message: WorkerToMain): Promise<void> {
       vscode.postMessage({ type: 'read', id, ranges: message.ranges });
       break;
     }
+    case 'wasm':
+      try {
+        const response = await fetch(window.TIFF_JPEG2000_URL);
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const data = await response.arrayBuffer();
+        postToWorker({ type: 'wasm', data }, [data]);
+      } catch (error) {
+        postToWorker({ type: 'wasm', data: null, message: `The JPEG 2000 decoder could not be loaded (${String(error)}).` });
+      }
+      break;
     case 'opened': {
       info = message.info;
       const pixels = info.pages.reduce((sum, p) => sum + p.levels.reduce((s, l) => s + l.width * l.height, 0), 0);

@@ -25,7 +25,8 @@
 - Settings: `tiffBigtiff.defaultContrast` and `tiffBigtiff.defaultColormap`, for images with more than 8 bits per sample, signed integers or floating point.
 - Works in VS Code for the Web (vscode.dev, github.dev), where files are read whole.
 - JPEG 2000 (compression 34712, and Aperio's 33003 and 33005), decoded with OpenJPEG in WebAssembly, loaded when a file needs it. Zoomed out, tiles are decoded at reduced size.
-- Aperio slides (SVS): the pyramid levels are used, where each was shown as a separate page, and the thumbnail, label and macro images are pages of their own, named.
+- Aperio slides (SVS): the pyramid levels are used, where each was shown as a separate page, and the thumbnail, label and macro images are pages of their own, named. `.svs` files open in the viewer.
+- Opening a TIFF file no longer reports "multiple default editors": the viewer was registered for `*.tif` and `*.TIF` alike, which VS Code matches as one pattern, and so counted twice.
 
 ## 0.1.0
 

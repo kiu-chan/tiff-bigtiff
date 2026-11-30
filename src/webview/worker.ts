@@ -49,6 +49,18 @@ function requestBytes(ranges: ByteRange[]): Promise<ArrayBuffer[]> {
 let source: MessageSource | undefined;
 let opened: Promise<OpenedTiff> | undefined;
 
+/** Waiting for the JPEG 2000 decoder's WebAssembly, which the page fetches. */
+let wasmWaiters: { resolve: (data: ArrayBuffer) => void; reject: (error: Error) => void }[] = [];
+
+function requestWasm(): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    wasmWaiters.push({ resolve, reject });
+    if (wasmWaiters.length === 1) {
+      post({ type: 'wasm' });
+    }
+  });
+}
+
 type TilesMessage = Extract<MainToWorker, { type: 'tiles' }>;
 
 interface Job {
@@ -386,18 +398,22 @@ scope.onmessage = (event) => {
   const message = event.data;
   switch (message.type) {
     case 'open': {
-      const wasmUrl = message.jpeg2000Url;
-      setJpeg2000Wasm(async () => {
-        const response = await fetch(wasmUrl);
-        if (!response.ok) throw new Error(`The JPEG 2000 decoder could not be loaded (${response.status}).`);
-        return response.arrayBuffer();
-      });
+      setJpeg2000Wasm(requestWasm);
       source = new MessageSource(message.fileSize, requestBytes);
       opened = openTiff(source);
       opened.then(
         (tiff) => post({ type: 'opened', info: tiff.info }),
         (error) => post({ type: 'openError', message: errorMessage(error) }),
       );
+      break;
+    }
+    case 'wasm': {
+      const waiters = wasmWaiters;
+      wasmWaiters = [];
+      for (const waiter of waiters) {
+        if (message.data) waiter.resolve(message.data);
+        else waiter.reject(new Error(message.message ?? 'The JPEG 2000 decoder could not be loaded.'));
+      }
       break;
     }
     case 'readResult':

@@ -61,12 +61,6 @@
             "filenamePattern": "*.tiff"
           },
           {
-            "filenamePattern": "*.TIF"
-          },
-          {
-            "filenamePattern": "*.TIFF"
-          },
-          {
             "filenamePattern": "*.btf"
           },
           {
@@ -74,6 +68,9 @@
           },
           {
             "filenamePattern": "*.tf2"
+          },
+          {
+            "filenamePattern": "*.svs"
           }
         ],
         "priority": "default"
