@@ -17,10 +17,16 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8` or `.tf2` file and it opens in the view
 - **Compression**: none, LZW, Deflate, JPEG, PackBits, Zstandard, WebP, LERC, and CCITT fax (modified Huffman RLE, Group 3, Group 4).
 - **Pixel formats**: unsigned integers of 1 to 32 or 64 bits, signed integers of 8, 16, 24, 32 or 64 bits, 16/32/64-bit floating point; either byte order, tiled or striped, chunky or planar.
 - **Colour models**: grayscale (WhiteIsZero / BlackIsZero), RGB, palette, CMYK, YCbCr, CIE L\*a\*b\*, with alpha (associated or unassociated).
-- **High bit depth and float data** are contrast-stretched: *min–max*, *2%–98%*, or the *full range* of the data type. NaN and GDAL NoData pixels are shown as transparent and left out of the statistics.
-- **Pixel readout**: the status bar shows the coordinates and the raw sample values under the cursor.
-- **Info panel**: format, byte order, dimensions, bit depth, compression, tiling, pyramid levels, and common tags (description, software, date, resolution, GeoTIFF EPSG code, …).
-- Reloads automatically when the file changes on disk, and restores the page, contrast, info panel and view when VS Code reopens the editor.
+- **High bit depth and float data** are contrast-stretched: *min–max*, *2%–98%*, the *full range* of the data type, or a *custom* range. NaN and GDAL NoData pixels are shown as transparent and left out of the statistics.
+- **Histogram** of the values shown, with their statistics: drag across it, or type a minimum and maximum, to choose the values shown from black to white.
+- **Bands**: show any band of a multi-band image (satellite imagery, fluorescence channels…) on its own, or three bands as an RGB composite.
+- **Colour maps** for single-band images: viridis, magma, inferno, plasma, turbo, inverted grey, and red, green, blue, cyan, magenta or yellow.
+- **Pixel readout**: the status bar shows the coordinates and the raw sample values under the cursor. Right-click to copy the value or the coordinates; <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>C</kbd> copies the values.
+- **GeoTIFF**: the map coordinates under the cursor, with latitude and longitude for geographic, UTM and Web Mercator coordinate systems; the coordinate system, pixel size and corner in the info panel.
+- **Export View as PNG**: the area in view, at the detail shown, with transparency, and a world file (`.pgw`) when the image is georeferenced.
+- **Info panel**: format, byte order, dimensions, bit depth, compression, tiling, pyramid levels, georeferencing, and common tags (description, software, date, resolution, …).
+- Reloads automatically when the file changes on disk, and restores the page, display and view when VS Code reopens the editor.
+- Works in VS Code for the Web (vscode.dev, github.dev), where files are read whole.
 
 ![A float32 elevation model with a 2%–98% contrast stretch: the sea is NoData and shows as transparent, the info panel lists the file's structure and GeoTIFF code, and the status bar shows the value under the cursor](images/screenshot-elevation.png)
 
@@ -33,7 +39,20 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8` or `.tf2` file and it opens in the view
 | Fit to window | Double-click, **Fit** | <kbd>0</kbd> |
 | Actual size (100%) | **1:1** | <kbd>1</kbd> |
 | Next / previous page | Page selector | <kbd>PageDown</kbd> / <kbd>PageUp</kbd>, <kbd>]</kbd> / <kbd>[</kbd> |
+| Bands, colour map, contrast | **Bands**, **Colours**, **Contrast** | |
+| Histogram and contrast range | **Histogram**, drag across the histogram | <kbd>H</kbd> |
 | Info panel | **Info** | <kbd>I</kbd> |
+| Copy the pixel value, coordinates, map coordinates, latitude and longitude | Right-click | <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>C</kbd> (values) |
+| Export the view as PNG | Right-click, or **TIFF: Export View as PNG…** in the command palette | |
+
+## Settings
+
+| Setting | Default | |
+| --- | --- | --- |
+| `tiffBigtiff.defaultContrast` | `minmax` | Contrast stretch of images with more than 8 bits per sample, signed integers or floating point: `minmax`, `percentile` (2%–98%) or `full` (the range of the data type). |
+| `tiffBigtiff.defaultColormap` | `grey` | Colour map of single-band images of that kind. |
+
+Pictures with 8 bits per sample or fewer are shown as they are, in grey, until you choose otherwise in the viewer.
 
 ## Using another editor for TIFF files
 
@@ -43,6 +62,8 @@ This viewer is registered as the default editor for TIFF files. To open a file w
 
 - Not supported: JPEG 2000 (e.g. some Aperio SVS), old-style JPEG (compression 6), LZMA, JPEG XL, and uncompressed chroma-subsampled YCbCr.
 - A sharp whole-image view of a huge image without pyramid levels needs every tile of the file, so zoomed all the way out it sharpens over a while (about 2 minutes for a 52-gigapixel, 9 GB slide); a rough overview is shown meanwhile. Zooming in only reads the area in view.
+- In VS Code for the Web, files are read whole (it cannot read part of a file), so files larger than the browser's memory do not open there.
+- Latitude and longitude are shown for geographic coordinates, Web Mercator, and UTM on WGS 84, NAD83, ETRS89 and GDA; other projections show map coordinates only.
 
 ## Development
 
@@ -52,7 +73,7 @@ npm run build          # bundle into dist/
 npm run typecheck
 pip install -r test/requirements.txt
 python3 test/make_fixtures.py   # writes test/fixtures/
-npm test               # decoder tests against the fixtures
+npm test               # decoder tests against the fixtures, and extension host tests
 npm run test:browser   # the webview in headless Chrome (set CHROME if it is not found)
 npm run package        # build tiff-bigtiff-<version>.vsix
 ```
@@ -65,13 +86,14 @@ Set the version in `package.json` and write its section in `CHANGELOG.md`, then 
 
 ### How it works
 
-- `src/tiffEditor.ts`: the custom editor in the extension host. It serves byte ranges of the file with positional reads.
+- `src/tiffEditor.ts`: the custom editor in the extension host. It serves byte ranges of the file with positional reads (`src/extension.ts`), or from the file read whole in VS Code for the Web (`src/extensionWeb.ts`), and runs the commands.
 - `src/webview/main.ts`: the viewer UI: canvas, zoom/pan, the display tile pyramid, info panel.
 - `src/webview/worker.ts`: a Web Worker that parses and decodes the TIFF with [geotiff.js](https://github.com/geotiffjs/geotiff.js), using a block-cached byte-range source (`messageSource.ts`).
-- `src/webview/tiff.ts`: page/pyramid discovery, chunked region reading with box-filter or nearest-neighbour downsampling, and colour conversion.
+- `src/webview/tiff.ts`: page/pyramid discovery, chunked region reading with box-filter or nearest-neighbour downsampling, statistics, colour conversion, and georeferencing.
+- `src/shared/display.ts`, `colormaps.ts`, `geo.ts`: what a page looks like with a choice of bands, contrast and colour map; colour maps; map coordinates.
 - `src/webview/ccitt.ts`: CCITT T.4 / T.6 fax decoder.
 - `src/webview/jpeg.ts`: JPEG tile decoding with the browser's native decoder, optionally at reduced size (geotiff.js' decoder as fallback).
 
 ## License
 
-[MIT](LICENSE). Bundles [geotiff.js](https://github.com/geotiffjs/geotiff.js) (MIT).
+[MIT](LICENSE). Bundles [geotiff.js](https://github.com/geotiffjs/geotiff.js) (MIT). The viridis, magma, inferno and plasma colour maps are by Nathaniel J. Smith, Stéfan van der Walt and Eric Firing (CC0); turbo is by Anton Mikhailov, © Google LLC (Apache License 2.0), in the approximation of [d3-scale-chromatic](https://github.com/d3/d3-scale-chromatic).

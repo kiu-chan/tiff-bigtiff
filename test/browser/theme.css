@@ -19,6 +19,9 @@
   --vscode-dropdown-background: #313131;
   --vscode-dropdown-foreground: #cccccc;
   --vscode-dropdown-border: #3c3c3c;
+  --vscode-input-background: #313131;
+  --vscode-input-foreground: #cccccc;
+  --vscode-input-border: #3c3c3c;
   --vscode-focusBorder: #0078d4;
   --vscode-progressBar-background: #0078d4;
 }

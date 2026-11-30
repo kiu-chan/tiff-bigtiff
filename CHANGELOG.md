@@ -16,6 +16,14 @@
 - A single read larger than 512 MB is reported as an error instead of being cut short.
 - While its tab is hidden, the viewer stops loading and drops the decoded data it is not showing (up to several hundred MB per file), and carries on when shown again.
 - The page, contrast stretch, info panel and view (zoom and position) are restored when VS Code reopens the editor.
+- Multi-band images: any band can be shown alone, in grey or a colour map, or three bands as an RGB composite (**Bands** in the toolbar).
+- Colour maps for single-band images: viridis, magma, inferno, plasma, turbo, inverted grey, and single colours for fluorescence channels.
+- A histogram of the values shown (**Histogram**, <kbd>H</kbd>), and a contrast range of your own: type it, or drag across the histogram. 8-bit images can be stretched too; they are still shown as stored by default.
+- GeoTIFF: the status bar shows the map coordinates under the pointer, with latitude and longitude for geographic, UTM and Web Mercator coordinate systems, and the info panel shows the coordinate system, pixel size and corner.
+- The context menu copies the value, the pixel coordinates, the map coordinates or the latitude and longitude of the pixel under the pointer; <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>C</kbd> copies the values under the pointer.
+- **Export View as PNG** (context menu or command palette) saves the area in view at the detail shown, with transparency, and a world file (`.pgw`) for georeferenced images.
+- Settings: `tiffBigtiff.defaultContrast` and `tiffBigtiff.defaultColormap`, for images with more than 8 bits per sample, signed integers or floating point.
+- Works in VS Code for the Web (vscode.dev, github.dev), where files are read whole.
 
 ## 0.1.0
 

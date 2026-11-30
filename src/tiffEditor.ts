@@ -1,19 +1,30 @@
-import * as fs from 'fs';
 import * as vscode from 'vscode';
-import type { ByteRange, HostToWebview, WebviewToHost } from './shared/protocol';
+import { isColormap } from './shared/colormaps';
+import type { ByteRange, HostToWebview, ViewerCommand, ViewerSettings, WebviewToHost } from './shared/protocol';
 
 /** Largest single read served to the webview (protects against corrupt byte counts). */
 const MAX_READ_BYTES = 512 * 1024 * 1024;
+
+/** A file opened for reads at any position (Node's file handles, in the desktop extension). */
+export interface RandomAccessFile {
+  size: number;
+  /** Reads into `buffer` from `position`; returns the bytes read (0 at the end). */
+  read(buffer: Uint8Array, offset: number, length: number, position: number): Promise<number>;
+  close(): Promise<void>;
+}
+
+/** Opens local files for positional reads, where the platform can (not in VS Code for the Web). */
+export type OpenLocalFile = (uri: vscode.Uri) => Promise<RandomAccessFile>;
 
 /**
  * Random access to the bytes of a TIFF file.
  *
  * Local files are read with positional reads so that multi-gigabyte BigTIFFs
  * never have to be loaded into memory. Files on other file systems (virtual
- * workspaces, etc.) are read once through `vscode.workspace.fs`.
+ * workspaces, VS Code for the Web) are read once through `vscode.workspace.fs`.
  */
 class TiffDocument implements vscode.CustomDocument {
-  private handle: fs.promises.FileHandle | undefined;
+  private file: RandomAccessFile | undefined;
   private bytes: Uint8Array | undefined;
   private opening: Promise<void> | undefined;
   size = 0;
@@ -23,7 +34,10 @@ class TiffDocument implements vscode.CustomDocument {
   private readonly watcher: vscode.FileSystemWatcher;
   private changeTimer: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(readonly uri: vscode.Uri) {
+  constructor(
+    readonly uri: vscode.Uri,
+    private readonly openLocal: OpenLocalFile | undefined,
+  ) {
     // Watch the folder (not recursively) for this file. A pattern made from the
     // file name would misread names with glob characters, such as "scan[1].tif".
     const folder = vscode.Uri.joinPath(uri, '..');
@@ -45,9 +59,9 @@ class TiffDocument implements vscode.CustomDocument {
   }
 
   private async doOpen(): Promise<void> {
-    if (this.uri.scheme === 'file') {
-      this.handle = await fs.promises.open(this.uri.fsPath, 'r');
-      this.size = (await this.handle.stat()).size;
+    if (this.uri.scheme === 'file' && this.openLocal) {
+      this.file = await this.openLocal(this.uri);
+      this.size = this.file.size;
     } else {
       this.bytes = await vscode.workspace.fs.readFile(this.uri);
       this.size = this.bytes.byteLength;
@@ -78,7 +92,7 @@ class TiffDocument implements vscode.CustomDocument {
     const out = new Uint8Array(length);
     let done = 0;
     while (done < length) {
-      const { bytesRead } = await this.handle!.read(out, done, length - done, start + done);
+      const bytesRead = await this.file!.read(out, done, length - done, start + done);
       if (bytesRead === 0) {
         break;
       }
@@ -88,11 +102,11 @@ class TiffDocument implements vscode.CustomDocument {
   }
 
   private async close(): Promise<void> {
-    const handle = this.handle;
-    this.handle = undefined;
+    const file = this.file;
+    this.file = undefined;
     this.bytes = undefined;
     this.opening = undefined;
-    await handle?.close().catch(() => undefined);
+    await file?.close().catch(() => undefined);
   }
 
   dispose(): void {
@@ -103,25 +117,75 @@ class TiffDocument implements vscode.CustomDocument {
   }
 }
 
+/** The extension's commands, run by the viewer they are invoked on. */
+const COMMANDS: Record<string, ViewerCommand> = {
+  'tiffBigtiff.copyPixelValue': 'copyValue',
+  'tiffBigtiff.copyPixelPosition': 'copyPosition',
+  'tiffBigtiff.copyMapCoordinates': 'copyMapCoordinates',
+  'tiffBigtiff.copyLatLon': 'copyLatLon',
+  'tiffBigtiff.exportView': 'exportView',
+};
+
+function readSettings(): ViewerSettings {
+  const config = vscode.workspace.getConfiguration('tiffBigtiff');
+  const contrast = config.get<string>('defaultContrast');
+  const colormap = config.get<string>('defaultColormap');
+  return {
+    defaultContrast: contrast === 'percentile' || contrast === 'full' ? contrast : 'minmax',
+    defaultColormap: isColormap(colormap) ? colormap : 'grey',
+  };
+}
+
+interface OpenPanel {
+  panel: vscode.WebviewPanel;
+  post: (message: HostToWebview) => Thenable<boolean>;
+}
+
 export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<TiffDocument> {
   static readonly viewType = 'tiffBigtiff.viewer';
 
-  static register(context: vscode.ExtensionContext): vscode.Disposable {
-    return vscode.window.registerCustomEditorProvider(
-      TiffEditorProvider.viewType,
-      new TiffEditorProvider(context.extensionUri),
-      {
+  static register(context: vscode.ExtensionContext, openLocal?: OpenLocalFile): vscode.Disposable {
+    const provider = new TiffEditorProvider(context.extensionUri, openLocal);
+    return vscode.Disposable.from(
+      vscode.window.registerCustomEditorProvider(TiffEditorProvider.viewType, provider, {
         supportsMultipleEditorsPerDocument: true,
         // Decoding large images is expensive; keep the result when the tab is hidden.
         webviewOptions: { retainContextWhenHidden: true },
-      },
+      }),
+      ...Object.entries(COMMANDS).map(([id, command]) =>
+        // From the context menu, the argument is the viewer's data-vscode-context.
+        vscode.commands.registerCommand(id, (context?: { tiffPanel?: unknown }) => provider.run(command, context?.tiffPanel)),
+      ),
+      vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration('tiffBigtiff')) {
+          const settings = readSettings();
+          for (const open of provider.panels.values()) void open.post({ type: 'settings', settings });
+        }
+      }),
     );
   }
 
-  constructor(private readonly extensionUri: vscode.Uri) {}
+  private readonly panels = new Map<string, OpenPanel>();
+  private activePanel: string | undefined;
+  private panelCounter = 0;
+
+  constructor(
+    private readonly extensionUri: vscode.Uri,
+    private readonly openLocal: OpenLocalFile | undefined,
+  ) {}
+
+  /** Runs a command on the viewer it was invoked on, or the active one. */
+  private run(command: ViewerCommand, panelId: unknown): void {
+    const open = (typeof panelId === 'string' && this.panels.get(panelId)) || (this.activePanel && this.panels.get(this.activePanel));
+    if (!open) {
+      void vscode.window.showInformationMessage('Open a TIFF file in the TIFF/BigTIFF viewer first.');
+      return;
+    }
+    void open.post({ type: 'command', command });
+  }
 
   async openCustomDocument(uri: vscode.Uri): Promise<TiffDocument> {
-    const document = new TiffDocument(uri);
+    const document = new TiffDocument(uri, this.openLocal);
     await document.open();
     return document;
   }
@@ -139,6 +203,11 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
 
     const post = (message: HostToWebview) => webview.postMessage(message);
     const fileName = document.uri.path.slice(document.uri.path.lastIndexOf('/') + 1);
+    const panelId = String(++this.panelCounter);
+    this.panels.set(panelId, { panel, post });
+    if (panel.active) {
+      this.activePanel = panelId;
+    }
 
     // The webview is kept when hidden (retainContextWhenHidden); it drops most of
     // its decoded data meanwhile, and does no work.
@@ -146,6 +215,9 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
     const disposables: vscode.Disposable[] = [];
     disposables.push(
       panel.onDidChangeViewState(() => {
+        if (panel.active) {
+          this.activePanel = panelId;
+        }
         if (panel.visible !== visible) {
           visible = panel.visible;
           void post({ type: 'visibility', visible });
@@ -155,7 +227,7 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
         switch (message.type) {
           case 'ready':
             await document.open().catch(() => undefined);
-            void post({ type: 'init', fileName, fileSize: document.size });
+            void post({ type: 'init', fileName, fileSize: document.size, settings: readSettings(), panelId });
             if (!visible) {
               void post({ type: 'visibility', visible });
             }
@@ -168,11 +240,27 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
               void post({ type: 'readError', id: message.id, message: String((error as Error)?.message ?? error) });
             }
             break;
+          case 'copy':
+            await vscode.env.clipboard.writeText(message.text);
+            vscode.window.setStatusBarMessage(`Copied ${message.text.length > 60 ? `${message.text.slice(0, 60)}…` : message.text}`, 3000);
+            break;
+          case 'export':
+            await exportImage(document.uri, message.data, message.name, message.worldFile);
+            break;
+          case 'notice':
+            void vscode.window.showInformationMessage(message.message);
+            break;
         }
       }),
       document.onDidChange(() => void post({ type: 'reload', fileSize: document.size })),
     );
-    panel.onDidDispose(() => disposables.forEach((d) => d.dispose()));
+    panel.onDidDispose(() => {
+      this.panels.delete(panelId);
+      if (this.activePanel === panelId) {
+        this.activePanel = undefined;
+      }
+      disposables.forEach((d) => d.dispose());
+    });
   }
 
   private getHtml(webview: vscode.Webview): string {
@@ -211,33 +299,62 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
       <button id="fit" title="Fit to window (0)">Fit</button>
       <button id="actual" title="Actual size (1)">1:1</button>
     </div>
+    <div class="group" id="bandsGroup" hidden>
+      <label for="bands">Bands</label>
+      <select id="bands" title="Samples shown"></select>
+      <select id="bandR" class="band" title="Band shown in red" aria-label="Red" hidden></select>
+      <select id="bandG" class="band" title="Band shown in green" aria-label="Green" hidden></select>
+      <select id="bandB" class="band" title="Band shown in blue" aria-label="Blue" hidden></select>
+    </div>
+    <label class="group" id="colormapGroup" hidden>
+      <span>Colours</span>
+      <select id="colormap" title="Colour map"></select>
+    </label>
     <label class="group" id="toneGroup" hidden title="How sample values are mapped to screen brightness">
       <span>Contrast</span>
       <select id="tone">
         <option value="minmax">Min – max</option>
         <option value="percentile">2% – 98%</option>
         <option value="full">Full range</option>
+        <option value="custom">Custom</option>
       </select>
     </label>
     <span class="spacer"></span>
+    <button id="histToggle" title="Histogram and contrast range (H)" aria-pressed="false" hidden>Histogram</button>
     <button id="infoToggle" title="Image information (I)" aria-pressed="false">Info</button>
   </div>
   <div id="main">
-    <div id="stage" tabindex="0">
+    <div id="stage" tabindex="0" data-vscode-context='{"webviewSection":"image","preventDefaultContextMenuItems":true}'>
       <canvas id="canvas"></canvas>
       <div id="progress" hidden><div id="progressBar"></div></div>
       <div id="message" hidden></div>
     </div>
-    <aside id="info" hidden></aside>
+    <aside id="adjust" class="panel" hidden>
+      <h3>Histogram</h3>
+      <canvas id="histogram" title="Drag to choose the values shown from black to white"></canvas>
+      <canvas id="colorbar"></canvas>
+      <div class="range">
+        <label>Min <input id="rangeMin" type="text" inputmode="decimal" spellcheck="false" autocomplete="off"></label>
+        <label>Max <input id="rangeMax" type="text" inputmode="decimal" spellcheck="false" autocomplete="off"></label>
+        <button id="rangeAuto" title="Back to the automatic contrast">Auto</button>
+      </div>
+      <table id="statsList"></table>
+      <p class="note">Drag across the histogram, or its edges, to choose the values shown from black to white. It counts the values of an overview of the page.</p>
+    </aside>
+    <aside id="info" class="panel" hidden></aside>
   </div>
   <div id="status">
     <span id="statusSize"></span>
     <span id="statusPos"></span>
+    <span id="statusGeo"></span>
     <span id="statusValue"></span>
     <span class="spacer"></span>
     <span id="statusProgress"></span>
   </div>
-  <script nonce="${nonce}">window.TIFF_WORKER_URL = ${JSON.stringify(asset('dist', 'webview', 'worker.js').toString())};</script>
+  <script nonce="${nonce}">
+    window.TIFF_WORKER_URL = ${JSON.stringify(asset('dist', 'webview', 'worker.js').toString())};
+    window.TIFF_JPEG2000_URL = ${JSON.stringify(asset('dist', 'webview', 'openjpeg.wasm').toString())};
+  </script>
   <script nonce="${nonce}" src="${asset('dist', 'webview', 'main.js')}"></script>
 </body>
 </html>`;
@@ -255,7 +372,33 @@ function isSameFile(a: vscode.Uri, b: vscode.Uri): boolean {
   }
   const pa = a.path.normalize();
   const pb = b.path.normalize();
-  return process.platform === 'linux' ? pa === pb : pa.toLowerCase() === pb.toLowerCase();
+  // In VS Code for the Web there is no process: compare exactly.
+  const platform = (globalThis as { process?: { platform?: string } }).process?.platform;
+  return platform === 'darwin' || platform === 'win32' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+}
+
+/** Asks where to save an exported image, and saves it (with its world file, if any). */
+async function exportImage(source: vscode.Uri, data: Uint8Array, name: string, worldFile: string | undefined): Promise<void> {
+  const target = await vscode.window.showSaveDialog({
+    defaultUri: vscode.Uri.joinPath(source, '..', name),
+    filters: { 'PNG image': ['png'] },
+    title: 'Export View as PNG',
+  });
+  if (!target) {
+    return;
+  }
+  try {
+    await vscode.workspace.fs.writeFile(target, data);
+    if (worldFile) {
+      // "view.png" -> "view.pgw", as GIS software looks for it.
+      const path = target.path.replace(/(\.[^./]*)?$/, '.pgw');
+      await vscode.workspace.fs.writeFile(target.with({ path }), new TextEncoder().encode(`${worldFile}\n`));
+    }
+    const shown = target.path.slice(target.path.lastIndexOf('/') + 1);
+    vscode.window.setStatusBarMessage(`Saved ${shown}${worldFile ? ' and its world file' : ''}`, 5000);
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Could not save the image: ${(error as Error)?.message ?? error}`);
+  }
 }
 
 function createNonce(): string {

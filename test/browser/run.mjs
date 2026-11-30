@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as esbuild from 'esbuild';
 import { findChrome, launch } from './cdp.mjs';
 import { startServer } from './server.mjs';
 
@@ -29,6 +30,10 @@ if (!chrome) {
   process.exit(1);
 }
 
+// The colour maps, to know what colours to expect.
+const colormapsModule = await esbuild.build({ entryPoints: [join(root, 'src', 'shared', 'colormaps.ts')], bundle: true, format: 'esm', write: false });
+const { colormapLut } = await import(`data:text/javascript;base64,${Buffer.from(colormapsModule.outputFiles[0].text).toString('base64')}`);
+
 const server = await startServer();
 const base = `http://127.0.0.1:${server.address().port}`;
 const browser = await launch(chrome);
@@ -40,7 +45,11 @@ const settled = `(() => {
   return size !== '' && document.getElementById('statusProgress').textContent === '' && document.getElementById('progress').hidden;
 })()`;
 
-async function open(name, query = '') {
+/** Opens a file in a new viewer; its saved state (see host.js) is dropped unless `keepState`. */
+async function open(name, query = '', { keepState = false } = {}) {
+  if (!keepState) {
+    await browser.evaluate('try { sessionStorage.clear(); } catch {}');
+  }
   browser.logs.length = 0;
   await browser.goto(`${base}/?file=${encodeURIComponent(fixture(name))}${query}`);
 }
@@ -78,6 +87,36 @@ async function readout() {
   })()`);
   // "R 255  G 0  B 0" or "Value: 28": the last word of each part is the number.
   return { pos, values: text.split(/\s{2,}/).map((part) => Number(part.trim().split(/\s+/).pop())) };
+}
+
+/** The canvas pixel at the centre of the stage, where readout() points: [r, g, b, a]. */
+const centre = () =>
+  browser.evaluate(`(() => {
+    const s = document.getElementById('stage');
+    const x = Math.floor((s.clientWidth / 2) * devicePixelRatio);
+    const y = Math.floor((s.clientHeight / 2) * devicePixelRatio);
+    return Array.from(document.getElementById('canvas').getContext('2d').getImageData(x, y, 1, 1).data);
+  })()`);
+
+/** Chooses an option of a select, or types into an input, as the user would. */
+const choose = (id, value) =>
+  browser.evaluate(`(() => {
+    const element = document.getElementById(${JSON.stringify(id)});
+    element.value = ${JSON.stringify(String(value))};
+    element.dispatchEvent(new Event('change'));
+  })()`);
+
+const text = (id) => browser.evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
+const isHidden = (id) => browser.evaluate(`document.getElementById(${JSON.stringify(id)}).hidden`);
+
+/** "x 40, y 32" -> [40, 32] */
+const position = (pos) => pos.match(/\d+/g).map(Number);
+
+/** Whether `rgb` is the colour of `map` for t (0 to 1) give or take one step of the map. */
+function isMapColour(rgb, map, t) {
+  const lut = colormapLut(map);
+  const j = Math.round(t * 255);
+  return [j - 1, j, j + 1].some((i) => i >= 0 && i < 256 && [0, 1, 2].every((c) => Math.abs(lut[i * 3 + c] - rgb[c]) <= 1));
 }
 
 function assertClose(actual, expected, tolerance, what) {
@@ -188,12 +227,180 @@ await test('the page, contrast, info panel and view are restored', async () => {
   const before = { zoom: await browser.evaluate(`document.getElementById('zoomLabel').textContent`), at: (await readout()).pos };
   await new Promise((r) => setTimeout(r, 500)); // the state is saved shortly after a change
   // VS Code recreates the webview, with the state it saved.
-  await open('uncompressed_u16.tif');
+  await open('uncompressed_u16.tif', '', { keepState: true });
   await stable();
   assert.equal(await browser.evaluate(`document.getElementById('zoomLabel').textContent`), before.zoom);
   assert.equal(await browser.evaluate(`document.getElementById('tone').value`), 'percentile');
   assert.equal(await browser.evaluate(`document.getElementById('info').hidden`), false);
   assert.equal((await readout()).pos, before.at, 'the same pixel should be at the centre');
+  assertNoLogs();
+});
+
+await test('the bands, colour map, range and histogram are restored', async () => {
+  await open('multiband_u16.tif');
+  await stable();
+  await choose('bands', 'b2');
+  await choose('colormap', 'inferno');
+  await browser.evaluate(`document.getElementById('histToggle').click()`);
+  await stable();
+  await choose('rangeMin', 100);
+  await choose('rangeMax', 9000);
+  await stable();
+  const before = await centre();
+  await new Promise((r) => setTimeout(r, 500)); // the state is saved shortly after a change
+  await open('multiband_u16.tif', '', { keepState: true });
+  await stable();
+  assert.equal(await browser.evaluate(`document.getElementById('bands').value`), 'b2');
+  assert.equal(await browser.evaluate(`document.getElementById('colormap').value`), 'inferno');
+  assert.equal(await browser.evaluate(`document.getElementById('tone').value`), 'custom');
+  assert.equal(await browser.evaluate(`document.getElementById('rangeMax').value`), '9000');
+  assert.equal(await isHidden('adjust'), false);
+  assert.deepEqual(await centre(), before);
+  assertNoLogs();
+});
+
+console.log('Display');
+const bandValue = (k, x, y) => x * (k + 1) * 100 + y * 7;
+const bandMax = (k) => bandValue(k, 79, 63);
+
+await test('bands, colour maps and a custom range', async () => {
+  await open('multiband_u16.tif');
+  await stable();
+  assert.equal(await isHidden('bandsGroup'), false, 'a multi-band image has a band selector');
+  const { pos, values } = await readout();
+  const [x, y] = position(pos);
+  assert.deepEqual(values, [0, 1, 2, 3, 4].map((k) => bandValue(k, x, y)));
+
+  await choose('bands', 'b3');
+  await stable();
+  const grey = Math.round((bandValue(3, x, y) * 255) / bandMax(3));
+  assertClose((await centre()).slice(0, 3), [grey, grey, grey], 1, 'band 4 in grey');
+
+  await choose('colormap', 'viridis');
+  await stable();
+  assert.ok(isMapColour(await centre(), 'viridis', bandValue(3, x, y) / bandMax(3)), `viridis: ${await centre()}`);
+
+  await choose('bands', 'composite');
+  await stable();
+  assert.equal(await isHidden('bandR'), false, 'a composite shows a band for each colour');
+  assert.equal(await isHidden('colormapGroup'), true, 'a composite has no colour map');
+  const expected = [0, 1, 2].map((k) => Math.round((bandValue(k, x, y) * 255) / bandMax(k)));
+  assertClose((await centre()).slice(0, 3), expected, 1, 'composite of bands 1, 2, 3');
+  await choose('bandR', '4');
+  await stable();
+  assertClose((await centre()).slice(0, 3), [Math.round((bandValue(4, x, y) * 255) / bandMax(4)), expected[1], expected[2]], 1, 'red from band 5');
+
+  // A single band again, and its histogram: the range shown can be typed in, dragged, and reset.
+  await choose('bands', 'b3');
+  await choose('colormap', 'grey');
+  await browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'h', bubbles: true }))`);
+  await stable();
+  assert.equal(await isHidden('adjust'), false, 'H opens the histogram');
+  await browser.waitFor(`document.getElementById('statsList').children.length > 0`);
+  const table = await browser.evaluate(`Array.from(document.getElementById('statsList').rows, (r) => Array.from(r.cells, (c) => c.textContent))`);
+  assert.deepEqual(table, [['', 'Band 4'], ['Min', '0'], ['Max', '32041'], ['2%', '666'], ['98%', '31368']]);
+  const v = bandValue(3, x, y);
+  await choose('rangeMin', 0);
+  await choose('rangeMax', Math.round(v / 2));
+  await stable();
+  assert.equal(await browser.evaluate(`document.getElementById('tone').value`), 'custom');
+  assert.deepEqual((await centre()).slice(0, 3), [255, 255, 255], 'above the range: white');
+  await choose('rangeMin', v * 2);
+  await choose('rangeMax', v * 3);
+  await stable();
+  assert.deepEqual((await centre()).slice(0, 3), [0, 0, 0], 'below the range: black');
+  await browser.evaluate(`document.getElementById('rangeAuto').click()`);
+  await stable();
+  assert.equal(await browser.evaluate(`document.getElementById('tone').value`), 'minmax');
+  assertClose((await centre()).slice(0, 3), [grey, grey, grey], 1, 'back to the automatic range');
+  // Drag across the middle half of the histogram (its axis is the band's range, 0 to 32041).
+  await browser.evaluate(`(() => {
+    const c = document.getElementById('histogram');
+    const r = c.getBoundingClientRect();
+    const at = (type, f) => c.dispatchEvent(new PointerEvent(type, { clientX: r.left + r.width * f, clientY: r.top + r.height / 2, pointerId: 1, button: 0, bubbles: true }));
+    at('pointerdown', 0.25);
+    at('pointermove', 0.5);
+    at('pointermove', 0.75);
+    at('pointerup', 0.75);
+  })()`);
+  await stable();
+  const range = [Number(await browser.evaluate(`document.getElementById('rangeMin').value`)), Number(await browser.evaluate(`document.getElementById('rangeMax').value`))];
+  assertClose(range, [0.25 * bandMax(3), 0.75 * bandMax(3)], bandMax(3) / 100, 'dragged range');
+  assertNoLogs();
+});
+
+await test('the default colour map and contrast come from the settings', async () => {
+  const settings = `&settings=${encodeURIComponent(JSON.stringify({ defaultColormap: 'magma', defaultContrast: 'full' }))}`;
+  await open('multiband_u16.tif', settings);
+  await stable();
+  const [x, y] = position((await readout()).pos);
+  // Full range of 16 bits, in magma.
+  assert.ok(isMapColour(await centre(), 'magma', bandValue(0, x, y) / 65535), `magma: ${await centre()}`);
+  assert.equal(await browser.evaluate(`document.getElementById('tone').value`), 'full');
+  // Changed while open.
+  await browser.evaluate(`window.__host.setSettings({ defaultColormap: 'grey', defaultContrast: 'minmax' })`);
+  await stable();
+  const grey = Math.round((bandValue(0, x, y) * 255) / bandMax(0));
+  assertClose((await centre()).slice(0, 3), [grey, grey, grey], 1, 'grey, min-max');
+  // 8-bit pictures are shown as they are, in grey.
+  await open('geo_utm.tif', settings);
+  await stable();
+  const [gx, gy] = position((await readout()).pos);
+  assert.deepEqual((await centre()).slice(0, 3), [gx + gy, gx + gy, gx + gy]);
+  assertNoLogs();
+});
+
+await test('map coordinates in the status bar and the info panel', async () => {
+  await open('geo_utm.tif');
+  await stable();
+  const [x, y] = position((await readout()).pos);
+  const geo = await text('statusGeo');
+  assert.ok(geo.startsWith(`${630000 + x * 10 + 5}, ${4834000 - y * 10 - 5} m · `), geo);
+  assert.match(geo, /^\d+, \d+ m · 43\.\d{6}° N, 79\.\d{6}° W$/);
+  await browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', bubbles: true }))`);
+  assert.match(await text('info'), /GeoreferencingCoordinate systemEPSG:32617, WGS 84 \/ UTM zone 17NPixel size10 × 10 m/);
+  assertNoLogs();
+});
+
+await test('copy values and coordinates, and export the view', async () => {
+  await open('geo_utm.tif');
+  await stable();
+  const { pos, values } = await readout();
+  const [x, y] = position(pos);
+  // Ctrl/Cmd+C: the values under the pointer.
+  const copied = await browser.evaluate(`(() => {
+    const data = new DataTransfer();
+    document.dispatchEvent(new ClipboardEvent('copy', { clipboardData: data, bubbles: true, cancelable: true }));
+    return data.getData('text/plain');
+  })()`);
+  assert.equal(copied, String(values[0]));
+  // The context menu's commands act on the pixel it was opened on.
+  await browser.evaluate(`(() => {
+    const r = document.getElementById('stage').getBoundingClientRect();
+    document.getElementById('stage').dispatchEvent(new MouseEvent('contextmenu', { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, bubbles: true }));
+  })()`);
+  const run = (command) => browser.evaluate(`window.__host.command(${JSON.stringify(command)}).then((m) => ({ ...m, data: m.data && Array.from(m.data) }))`);
+  assert.deepEqual(await run('copyValue'), { type: 'copy', text: String(x + y) });
+  assert.deepEqual(await run('copyPosition'), { type: 'copy', text: `${x}, ${y}` });
+  assert.deepEqual(await run('copyMapCoordinates'), { type: 'copy', text: `${630000 + x * 10 + 5}, ${4834000 - y * 10 - 5}` });
+  assert.match((await run('copyLatLon')).text, /^43\.\d{6}, -79\.\d{6}$/);
+
+  // Export: the whole image is in view at 100%, so the PNG is the image itself.
+  const exported = await run('exportView');
+  assert.equal(exported.type, 'export');
+  assert.equal(exported.name, 'geo_utm.png');
+  const png = Buffer.from(exported.data);
+  assert.equal(png.subarray(1, 4).toString(), 'PNG');
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [80, 64]);
+  const pixels = await browser.evaluate(`(async () => {
+    const bitmap = await createImageBitmap(new Blob([new Uint8Array(${JSON.stringify(exported.data)})], { type: 'image/png' }));
+    const c = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
+    c.drawImage(bitmap, 0, 0);
+    return [[0, 0], [79, 0], [${x}, ${y}], [79, 63]].map(([px, py]) => Array.from(c.getImageData(px, py, 1, 1).data));
+  })()`);
+  assert.deepEqual(pixels, [[0, 0, 0, 255], [79, 79, 79, 255], [x + y, x + y, x + y, 255], [142, 142, 142, 255]]);
+  // The world file: pixel size, rotation, and the centre of the first pixel.
+  assert.equal(exported.worldFile, ['10', '0', '0', '-10', '630005', '4833995'].join('\n'));
   assertNoLogs();
 });
 

@@ -112,6 +112,11 @@ export async function launch(binary, { width = 1000, height = 650 } = {}) {
     logs,
     evaluate,
     waitFor,
+    /** A PNG of the page. */
+    async screenshot() {
+      const { data } = await send('Page.captureScreenshot', { format: 'png' });
+      return Buffer.from(data, 'base64');
+    },
     async goto(url) {
       await send('Page.navigate', { url });
       await waitFor('document.readyState === "complete"');

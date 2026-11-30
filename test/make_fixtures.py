@@ -231,6 +231,51 @@ with tifffile.TiffWriter(path('subifd_pyramid.tif'), bigtiff=True) as tw:
         tw.write(sub[::f, ::f], tile=(256, 256), compression='zlib', subfiletype=1)
 
 # ---------------------------------------------------------------------------
+# Display: bands, contrast, colour maps.
+
+# Five bands of 16-bit data, as satellite images store them (minisblack, extra samples).
+my, mx = np.mgrid[0:64, 0:80]
+multiband = np.stack([mx * (k + 1) * 100 + my * 7 for k in range(5)]).astype(np.uint16)
+tifffile.imwrite(path('multiband_u16.tif'), multiband, photometric='minisblack', planarconfig='separate')
+# 16-bit RGB whose channels span different ranges.
+rgb16 = np.stack([1000 + mx * 10, 20000 + my * 100, 5000 + (mx + my) * 20], -1).astype(np.uint16)
+tifffile.imwrite(path('rgb16_ranges.tif'), rgb16, photometric='rgb')
+
+# ---------------------------------------------------------------------------
+# Georeferencing (GeoTIFF tags: pixel scale, tiepoint, transformation, keys).
+
+
+def geotiff(name, data, keys, ascii=None, scale=None, tiepoint=None, transformation=None):
+    tags = []
+    if scale is not None:
+        tags.append((33550, 'd', 3, scale, True))
+    if tiepoint is not None:
+        tags.append((33922, 'd', 6, tiepoint, True))
+    if transformation is not None:
+        tags.append((34264, 'd', 16, transformation, True))
+    directory = [1, 1, 0, len(keys)] + [v for key in keys for v in key]
+    tags.append((34735, 'H', len(directory), directory, True))
+    if ascii is not None:
+        tags.append((34737, 's', 0, ascii, True))
+    tifffile.imwrite(path(name), data, extratags=tags)
+
+
+geo = (mx + my).astype(np.uint8)
+# WGS 84 / UTM zone 17N, 10 m pixels, top left corner at (630000, 4834000).
+geotiff('geo_utm.tif', geo,
+        [(1024, 0, 1, 1), (1025, 0, 1, 1), (1026, 34737, 22, 0), (3072, 0, 1, 32617)],
+        ascii='WGS 84 / UTM zone 17N|', scale=(10, 10, 0), tiepoint=(0, 0, 0, 630000, 4834000, 0))
+# WGS 84 longitude and latitude, PixelIsPoint: the tiepoint is the centre of the first pixel.
+geotiff('geo_wgs84_point.tif', geo,
+        [(1024, 0, 1, 2), (1025, 0, 1, 2), (2048, 0, 1, 4326)],
+        scale=(0.01, 0.01, 0), tiepoint=(0, 0, 0, 105.0, 21.0, 0))
+# Web Mercator with a rotated grid (ModelTransformation): 30 degrees, 2 m pixels.
+c, s_ = 2 * np.cos(np.pi / 6), 2 * np.sin(np.pi / 6)
+geotiff('geo_rotated_mercator.tif', geo,
+        [(1024, 0, 1, 1), (1025, 0, 1, 1), (3072, 0, 1, 3857)],
+        transformation=(c, -s_, 0, 11686000, -s_, -c, 0, 2391000, 0, 0, 0, 0, 0, 0, 0, 1))
+
+# ---------------------------------------------------------------------------
 # Decoded by the browser only (test/browser).
 
 tifffile.imwrite(path('webp_rgb.tif'), rgb8, photometric='rgb', compression='webp', tile=(128, 128))

@@ -22,6 +22,16 @@ const builds = [
     target: 'node18',
     external: ['vscode'],
   },
+  // Extension host in VS Code for the Web (a web worker: no Node.js)
+  {
+    ...common,
+    entryPoints: ['src/extensionWeb.ts'],
+    outfile: 'dist/web/extension.js',
+    platform: 'browser',
+    format: 'cjs',
+    target: 'es2022',
+    external: ['vscode'],
+  },
   // Webview UI
   {
     ...common,

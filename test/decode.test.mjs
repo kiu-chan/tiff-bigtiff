@@ -23,7 +23,13 @@ if (!existsSync(fixtures)) {
 const bundle = join(root, 'dist', 'test', 'tiff.mjs');
 await esbuild.build({
   stdin: {
-    contents: `export * from './src/webview/tiff.ts'; export { MessageSource } from './src/webview/messageSource.ts';`,
+    contents: [
+      `export * from './src/webview/tiff.ts';`,
+      `export { MessageSource } from './src/webview/messageSource.ts';`,
+      `export * from './src/shared/display.ts';`,
+      `export * from './src/shared/geo.ts';`,
+      `export * from './src/shared/colormaps.ts';`,
+    ].join('\n'),
     resolveDir: root,
     loader: 'ts',
   },
@@ -55,15 +61,25 @@ async function openFixture(name) {
   return { ...tiff, close: () => handle.close(), reads: () => reads, bytes: () => bytes };
 }
 
-async function render(page, window, outWidth, outHeight, tone = 'minmax') {
+/**
+ * Renders `window` of a page as the viewer does: `display` chooses bands,
+ * colour map, contrast and range, with the viewer's defaults. Statistics come
+ * from the rendered region itself.
+ */
+async function render(page, window, outWidth, outHeight, tone, display = {}) {
+  const bands = lib.validBands(page.info, display.bands ?? []);
+  const view = lib.viewOf(page, bands, display.colormap ?? 'grey');
   const { image, window: levelWindow } = lib.chooseLevel(page, window, outWidth);
-  const region = await lib.readRegion(page, image, levelWindow, outWidth, outHeight);
-  if (page.info.toneAdjustable) page.stats ??= lib.computeStats(page, region.data);
-  return { rgba: lib.toRGBA(page, region.data, outWidth * outHeight, tone), image, width: outWidth, height: outHeight };
+  const region = await lib.readRegion(page, image, levelWindow, outWidth, outHeight, {}, view.samples);
+  const adjustable = lib.isAdjustable(page.info, bands);
+  if (adjustable) lib.addStats(page, view.samples.slice(0, view.colors), region.data);
+  const mode = tone ?? (lib.isDataView(page.info, bands) ? 'minmax' : 'full');
+  const ranges = lib.viewRanges(page.info, bands, mode, display.range ?? null, (adjustable && lib.viewStats(page, view)) || []);
+  return { rgba: lib.toRGBA(view, region.data, outWidth * outHeight, ranges), image, width: outWidth, height: outHeight, ranges };
 }
 
-function renderFull(page, tone) {
-  return render(page, [0, 0, page.info.width, page.info.height], page.info.width, page.info.height, tone);
+function renderFull(page, tone, display) {
+  return render(page, [0, 0, page.info.width, page.info.height], page.info.width, page.info.height, tone, display);
 }
 
 function loadNpy(name) {
@@ -230,7 +246,8 @@ console.log('Gray / high bit depth');
 await test('gray16_deflate.tif (min-max stretch)', () =>
   withFixture('gray16_deflate.tif', async (tiff) => {
     const page = tiff.pages[0];
-    assert.equal(page.info.toneAdjustable, true);
+    assert.equal(lib.isAdjustable(page.info, []), true);
+    assert.equal(lib.isDataView(page.info, []), true);
     const result = await renderFull(page, 'minmax');
     assert.deepEqual(pixel(result, 0, 0), [0, 0, 0, 255]);
     assert.deepEqual(pixel(result, 0, 299), [255, 255, 255, 255]);
@@ -265,7 +282,7 @@ for (const name of ['float32_nan_zstd_pred.tif', 'float64_gray.tif']) {
   await test(name, () =>
     withFixture(name, async (tiff) => {
       const page = tiff.pages[0];
-      assert.equal(page.info.fullRangeAvailable, false);
+      assert.equal(lib.fullRange(page.info, []), null);
       const result = await renderFull(page);
       assert.equal(pixel(result, 5, 5)[3], 0, 'NaN should be transparent');
       assert.equal(pixel(result, 200, 200)[3], 255);
@@ -386,7 +403,7 @@ for (const name of ['nodata_f32_short.tif', 'nodata_f32_gdal.tif', 'nodata_u32_m
       const result = await renderFull(page);
       assert.equal(pixel(result, 5, 5)[3], 0, 'NoData should be transparent');
       assert.equal(pixel(result, 40, 40)[3], 255);
-      const { min, max } = page.stats;
+      const { min, max } = page.sampleStats.get(0);
       assert.ok(min >= 0 && max < 6e6, `NoData must not count in the statistics (min ${min}, max ${max})`);
       const small = await render(page, [0, 0, 80, 64], 40, 32);
       assert.equal(pixel(small, 2, 2)[3], 0, 'NoData should be transparent when downsampled');
@@ -489,6 +506,164 @@ await test('subifd_pyramid.tif uses the levels in its SubIFDs', () =>
     assert.ok(tiff.reads() - readsBefore < 20, `too many reads: ${tiff.reads() - readsBefore}`);
     assert.deepEqual(pixel(preview, 100, 50), [176, 176, 176, 255]);
     return preview;
+  }),
+);
+
+console.log('Display');
+const bandValue = (k, x, y) => x * (k + 1) * 100 + y * 7;
+await test('multiband_u16.tif: one band, in grey or a colour map', () =>
+  withFixture('multiband_u16.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    assert.equal(page.info.colorModel, 'gray');
+    assert.deepEqual(lib.selectableBands(page.info), [0, 1, 2, 3, 4]);
+    assert.deepEqual(await lib.readPixel(page, 10, 60), [0, 1, 2, 3, 4].map((k) => bandValue(k, 10, 60)));
+    // Band 4 (index 3), stretched over its own range (0 to 32041).
+    const band = await renderFull(page, undefined, { bands: [3] });
+    assert.deepEqual(band.ranges, [[0, bandValue(3, 79, 63)]]);
+    assert.deepEqual(pixel(band, 40, 32), [129, 129, 129, 255]);
+    const viridis = await renderFull(page, undefined, { bands: [0], colormap: 'viridis' });
+    assert.deepEqual(pixel(viridis, 0, 0), [68, 1, 84, 255], 'the lowest value is the first colour');
+    assert.deepEqual(pixel(viridis, 79, 63), [253, 231, 37, 255], 'the highest value is the last colour');
+    return viridis;
+  }),
+);
+
+await test('multiband_u16.tif: a composite stretches each band', () =>
+  withFixture('multiband_u16.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    const composite = await renderFull(page, undefined, { bands: [3, 2, 1] });
+    assert.deepEqual(pixel(composite, 10, 60), [35, 36, 38, 255]);
+    // A planar file: only the bands shown are read.
+    assert.deepEqual(lib.viewOf(page, [3, 2, 1]).samples, [3, 2, 1]);
+    // Bands the page does not have fall back to its own colours.
+    assert.deepEqual(lib.validBands(page.info, [7]), []);
+    assert.deepEqual(lib.validBands(page.info, [0, 1]), []);
+    return composite;
+  }),
+);
+
+await test('a custom range maps its ends to black and white', () =>
+  withFixture('multiband_u16.tif', async (tiff) => {
+    const result = await renderFull(tiff.pages[0], 'custom', { bands: [0], range: [1000, 3000] });
+    assert.equal(pixel(result, 5, 10)[0], 0);
+    assert.equal(pixel(result, 20, 0)[0], 128);
+    assert.equal(pixel(result, 79, 63)[0], 255);
+  }),
+);
+
+await test('an RGB picture is stretched with one range, keeping its colour balance', () =>
+  withFixture('rgb16_ranges.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    const natural = await renderFull(page);
+    assert.deepEqual(natural.ranges, [[1000, 26300], [1000, 26300], [1000, 26300]]);
+    assert.deepEqual(pixel(natural, 0, 0), [0, 192, 40, 255]);
+    const composite = await renderFull(page, undefined, { bands: [0, 1, 2] });
+    assert.deepEqual(pixel(composite, 0, 0), [0, 0, 0, 255]);
+    assert.deepEqual(pixel(composite, 79, 63), [255, 255, 255, 255]);
+  }),
+);
+
+await test('8-bit pictures are shown as stored, and can be stretched', () =>
+  withFixture('geo_utm.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    assert.equal(lib.isAdjustable(page.info, []), true);
+    assert.equal(lib.isDataView(page.info, []), false);
+    assert.equal(pixel(await renderFull(page), 40, 32)[0], 72);
+    assert.equal(pixel(await renderFull(page, 'minmax'), 40, 32)[0], 129);
+  }),
+);
+
+await test('histograms count every value once', () =>
+  withFixture('multiband_u16.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    await renderFull(page, undefined, { bands: [1] });
+    const stats = page.sampleStats.get(1);
+    const [counts] = lib.histograms([stats], stats.min, stats.max, 64);
+    assert.equal(counts.length, 64);
+    assert.equal(counts.reduce((a, b) => a + b, 0), 80 * 64);
+    assert.ok(counts[0] > 0 && counts[63] > 0);
+  }),
+);
+
+console.log('Georeferencing');
+/** UTM from latitude and longitude, with Snyder's series (USGS Professional Paper 1395): independent of the code tested. */
+function latLonToUtm(lat, lon, zone) {
+  const a = 6378137;
+  const f = 1 / 298.257223563;
+  const e2 = f * (2 - f);
+  const ep2 = e2 / (1 - e2);
+  const k0 = 0.9996;
+  const phi = (lat * Math.PI) / 180;
+  const N = a / Math.sqrt(1 - e2 * Math.sin(phi) ** 2);
+  const T = Math.tan(phi) ** 2;
+  const C = ep2 * Math.cos(phi) ** 2;
+  const A = (((lon - (zone * 6 - 183)) * Math.PI) / 180) * Math.cos(phi);
+  const e4 = e2 * e2;
+  const e6 = e4 * e2;
+  const M =
+    a *
+    ((1 - e2 / 4 - (3 * e4) / 64 - (5 * e6) / 256) * phi -
+      ((3 * e2) / 8 + (3 * e4) / 32 + (45 * e6) / 1024) * Math.sin(2 * phi) +
+      ((15 * e4) / 256 + (45 * e6) / 1024) * Math.sin(4 * phi) -
+      ((35 * e6) / 3072) * Math.sin(6 * phi));
+  const x = k0 * N * (A + ((1 - T + C) * A ** 3) / 6 + ((5 - 18 * T + T * T + 72 * C - 58 * ep2) * A ** 5) / 120);
+  const y =
+    k0 *
+    (M +
+      N * Math.tan(phi) * ((A * A) / 2 + ((5 - T + 9 * C + 4 * C * C) * A ** 4) / 24 + ((61 - 58 * T + T * T + 600 * C - 330 * ep2) * A ** 6) / 720));
+  return [x + 500000, lat < 0 ? y + 10000000 : y];
+}
+
+await test('UTM to latitude and longitude', () => {
+  // The CN Tower, as Wikipedia's article on UTM gives it.
+  const [lat, lon] = lib.utmToLatLon(630084, 4833438, 17, false);
+  assert.ok(Math.abs(lat - 43.642567) < 2e-5 && Math.abs(lon + 79.387139) < 2e-5, `${lat}, ${lon}`);
+  for (const [la, lo, zone] of [[21.0285, 105.8048, 48], [-33.8568, 151.2153, 56], [64.1, -21.9, 27], [-0.5, 32.2, 36], [45, 3.5, 31]]) {
+    const [e, n] = latLonToUtm(la, lo, zone);
+    const [la2, lo2] = lib.utmToLatLon(e, n, zone, la < 0);
+    assert.ok(Math.abs(la2 - la) < 1e-6 && Math.abs(lo2 - lo) < 1e-6, `(${la}, ${lo}) -> (${e}, ${n}) -> (${la2}, ${lo2})`);
+  }
+});
+
+await test('geo_utm.tif: map coordinates in metres, and latitude and longitude', () =>
+  withFixture('geo_utm.tif', async (tiff) => {
+    const { geo } = tiff.pages[0].info;
+    assert.deepEqual(geo.transform, [630000, 10, 0, 4834000, 0, -10]);
+    assert.equal(geo.crs, 'EPSG:32617');
+    assert.equal(geo.crsName, 'WGS 84 / UTM zone 17N');
+    assert.equal(geo.units, 'metre');
+    assert.deepEqual(geo.latLon, { kind: 'utm', zone: 17, south: false });
+    // The centre of pixel (8, 56) is at (630085, 4833435).
+    assert.equal(lib.describeLocation(geo, 8, 56), '630085, 4833435 m · 43.642535° N, 79.387131° W');
+  }),
+);
+
+await test('geo_wgs84_point.tif: longitude and latitude of pixel centres (PixelIsPoint)', () =>
+  withFixture('geo_wgs84_point.tif', async (tiff) => {
+    const { geo } = tiff.pages[0].info;
+    assert.equal(geo.crs, 'EPSG:4326');
+    assert.equal(geo.units, 'degree');
+    assert.deepEqual(geo.latLon, { kind: 'geographic' });
+    assert.equal(lib.describeLocation(geo, 0, 0), '21.000000° N, 105.000000° E');
+    assert.equal(lib.describeLocation(geo, 10, 20), '20.800000° N, 105.100000° E');
+  }),
+);
+
+await test('geo_rotated_mercator.tif: a rotated grid in Web Mercator', () =>
+  withFixture('geo_rotated_mercator.tif', async (tiff) => {
+    const { geo } = tiff.pages[0].info;
+    const t = geo.transform;
+    assert.ok(Math.abs(t[1] - 2 * Math.cos(Math.PI / 6)) < 1e-9 && Math.abs(t[2] + 1) < 1e-9 && t[0] === 11686000, String(t));
+    assert.deepEqual(geo.latLon, { kind: 'webMercator' });
+    assert.deepEqual(lib.mapToLatLon(geo.latLon, 20037508.342789244, 0).map((v) => Math.round(v * 1e6) / 1e6), [0, 180]);
+    const [lat, lon] = lib.mapToLatLon(geo.latLon, ...lib.pixelToMap(geo, 0, 0));
+    assert.ok(Math.abs(lon - 104.97712) < 1e-5 && Math.abs(lat - 20.99263) < 1e-5, `${lat}, ${lon}`);
+  }),
+);
+
+await test('files without georeferencing have none', () =>
+  withFixture('multiband_u16.tif', async (tiff) => {
+    assert.equal(tiff.pages[0].info.geo, null);
   }),
 );
 

@@ -7,6 +7,7 @@
  * The worker never touches the file directly: it asks for byte ranges, the
  * webview relays the request to the extension host, which reads the file.
  */
+import type { ColormapName } from './colormaps';
 
 export interface ByteRange {
   offset: number;
@@ -16,7 +17,33 @@ export interface ByteRange {
 /** [x0, y0, x1, y1] in pixels, x1/y1 exclusive. */
 export type PixelWindow = [number, number, number, number];
 
-export type ToneMode = 'minmax' | 'percentile' | 'full';
+/** How sample values are mapped to brightness: from their statistics, the data type's range, or a range of the user's. */
+export type ToneMode = 'minmax' | 'percentile' | 'full' | 'custom';
+
+/** How a page is shown. */
+export interface DisplaySpec {
+  /**
+   * The samples shown: [] for the page's own colours, [band] for one band (in
+   * grey or a colour map), [red, green, blue] for a colour composite.
+   */
+  bands: number[];
+  tone: ToneMode;
+  /** The values shown as black and white (the ends of the colour map) when `tone` is 'custom'. */
+  range: [number, number] | null;
+  /** Colour map of single-band views. */
+  colormap: ColormapName;
+}
+
+/** Settings of the extension (`tiffBigtiff.*`) that the viewer uses. */
+export interface ViewerSettings {
+  /** Contrast of images with more than 8 bits per sample, signed or floating point. */
+  defaultContrast: 'minmax' | 'percentile' | 'full';
+  /** Colour map of single-band images of the same kind. */
+  defaultColormap: ColormapName;
+}
+
+/** Commands of the editor's context menu and command palette, run by the webview. */
+export type ViewerCommand = 'copyValue' | 'copyPosition' | 'copyMapCoordinates' | 'copyLatLon' | 'exportView';
 
 /**
  * Downsampled regions of up to this many source pixels are averaged (box
@@ -30,16 +57,24 @@ export const AVERAGE_LIMIT = 96 * 1024 * 1024;
 // ---------------------------------------------------------------------------
 
 export type HostToWebview =
-  | { type: 'init'; fileName: string; fileSize: number }
+  | { type: 'init'; fileName: string; fileSize: number; settings: ViewerSettings; panelId: string }
   | { type: 'readResult'; id: number; data: Uint8Array[] }
   | { type: 'readError'; id: number; message: string }
   | { type: 'reload'; fileSize: number }
   /** The editor was hidden (another tab in front) or shown again. */
-  | { type: 'visibility'; visible: boolean };
+  | { type: 'visibility'; visible: boolean }
+  | { type: 'settings'; settings: ViewerSettings }
+  | { type: 'command'; command: ViewerCommand };
 
 export type WebviewToHost =
   | { type: 'ready' }
-  | { type: 'read'; id: number; ranges: ByteRange[] };
+  | { type: 'read'; id: number; ranges: ByteRange[] }
+  /** Text for the clipboard. */
+  | { type: 'copy'; text: string }
+  /** A PNG image of the view, to save; `worldFile` georeferences it (an ESRI world file). */
+  | { type: 'export'; data: Uint8Array; name: string; worldFile?: string }
+  /** A message for the user (e.g. why a command did nothing). */
+  | { type: 'notice'; message: string };
 
 // ---------------------------------------------------------------------------
 // Webview <-> worker
@@ -55,15 +90,47 @@ export interface LevelInfo {
   tileHeight: number;
 }
 
+/** How the samples of a page make colours. */
+export type ColorModel = 'gray' | 'rgb' | 'palette' | 'cmyk' | 'ycbcr' | 'lab';
+
+/** How map coordinates convert to latitude and longitude, when they can without a projection library. */
+export type LatLonConversion =
+  | { kind: 'geographic' }
+  | { kind: 'utm'; zone: number; south: boolean }
+  | { kind: 'webMercator' };
+
+/** Georeferencing of a page (GeoTIFF). */
+export interface GeoInfo {
+  /**
+   * Map coordinates of an image position (x, y), in pixels from the top left
+   * corner of the image: X = t[0] + t[1] x + t[2] y, Y = t[3] + t[4] x + t[5] y.
+   */
+  transform: [number, number, number, number, number, number];
+  /** Coordinate reference system, e.g. "EPSG:32648", or '' when not given as a code. */
+  crs: string;
+  /** Its name as the file gives it (GeoTIFF citation), if any. */
+  crsName: string;
+  /** Unit of the map coordinates. */
+  units: 'degree' | 'metre' | 'foot' | 'US survey foot' | '';
+  latLon: LatLonConversion | null;
+}
+
 export interface PageInfo {
   /** IFD index inside the file. */
   ifd: number;
+  /** What the page is, when the file says (e.g. the label of a slide scan). */
+  name?: string;
   width: number;
   height: number;
   samplesPerPixel: number;
   bitsPerSample: number[];
+  /** 1: unsigned integer, 2: signed integer, 3: floating point. */
+  sampleFormatCode: number;
   sampleFormat: string;
   photometric: string;
+  colorModel: ColorModel;
+  /** Index of the alpha sample, if any. */
+  alphaSample: number | null;
   compression: string;
   planar: string;
   layout: string;
@@ -73,12 +140,9 @@ export interface PageInfo {
   levels: LevelInfo[];
   /** Whether downsampling averages pixels (up to AVERAGE_LIMIT); palette indices cannot be averaged. */
   averaged: boolean;
-  /** Whether the tone (contrast stretch) selector is meaningful for this page. */
-  toneAdjustable: boolean;
-  /** Whether "full range" makes sense (integer data). */
-  fullRangeAvailable: boolean;
   /** Label of each sample, e.g. R, G, B, A. */
   sampleLabels: string[];
+  geo: GeoInfo | null;
   /** Human readable tag list for the info panel. */
   tags: [string, string][];
   /** Decoding problem detected up front (e.g. unsupported compression). */
@@ -101,23 +165,50 @@ export interface TileSpec {
   outHeight: number;
 }
 
+/** Statistics of the values of one sample (or of several, pooled), from an overview of the page. */
+export interface ChannelStats {
+  min: number;
+  max: number;
+  /** 2nd and 98th percentiles. */
+  p02: number;
+  p98: number;
+}
+
+/** Statistics of the samples a view shows, for the contrast stretch and the histogram. */
+export interface ViewStats {
+  /** One per colour sample shown. */
+  channels: ChannelStats[];
+  /** The three samples of an RGB page pooled: their common stretch. */
+  joint: ChannelStats | null;
+  /** Histograms of the channels, of equal bins from `lo` to `hi`. */
+  lo: number;
+  hi: number;
+  bins: number[][];
+}
+
 export type MainToWorker =
-  | { type: 'open'; fileSize: number }
+  | {
+      type: 'open';
+      fileSize: number;
+      /** Where the JPEG 2000 decoder's WebAssembly is, loaded when a file needs it. */
+      jpeg2000Url: string;
+    }
   | { type: 'readResult'; id: number; data: ArrayBuffer[] }
   | { type: 'readError'; id: number; message: string }
   | {
       /**
        * The display tiles wanted now, most urgent first. Replaces the previous
        * list: tiles no longer listed are abandoned. `generation` changes when
-       * the page or tone changes, which invalidates everything rendered before.
+       * the page or the display changes, which invalidates everything rendered before.
        */
       type: 'tiles';
       generation: number;
       page: number;
-      tone: ToneMode;
+      display: DisplaySpec;
       tiles: TileSpec[];
     }
   | { type: 'pixel'; reqId: number; page: number; x: number; y: number }
+  | { type: 'stats'; reqId: number; page: number; bands: number[] }
   /** The viewer is hidden: stop rendering and drop decoded data. */
   | { type: 'trim' };
 
@@ -137,4 +228,6 @@ export type WorkerToMain =
       final: boolean;
     }
   | { type: 'tileError'; generation: number; id: string; message: string }
-  | { type: 'pixel'; reqId: number; x: number; y: number; values: number[] | null };
+  | { type: 'pixel'; reqId: number; x: number; y: number; values: number[] | null }
+  /** Null when the view has no contrast to adjust (e.g. a palette image) or cannot be read. */
+  | { type: 'stats'; reqId: number; page: number; bands: number[]; stats: ViewStats | null };

@@ -1,5 +1,19 @@
+import { COLORMAP_LABELS, COLORMAPS, colormapLut, isColormap, type ColormapName } from '../shared/colormaps';
+import {
+  effectiveTone,
+  fullRange,
+  isAdjustable,
+  isDataView,
+  selectableBands,
+  validBands,
+  viewModel,
+  viewRanges,
+} from '../shared/display';
+import { describeLocation, formatLatLon, formatMap, mapToLatLon, pixelToMap } from '../shared/geo';
 import {
   AVERAGE_LIMIT,
+  type ChannelStats,
+  type DisplaySpec,
   type FileInfo,
   type HostToWebview,
   type MainToWorker,
@@ -7,6 +21,9 @@ import {
   type PixelWindow,
   type TileSpec,
   type ToneMode,
+  type ViewerCommand,
+  type ViewerSettings,
+  type ViewStats,
   type WebviewToHost,
   type WorkerToMain,
 } from '../shared/protocol';
@@ -14,8 +31,13 @@ import {
 /** What is restored when VS Code recreates the webview (e.g. after a restart). */
 interface SavedState {
   page: number;
-  tone: ToneMode;
+  /** The user's choices; absent: the default for the page. */
+  tone?: ToneMode;
+  range?: [number, number] | null;
+  colormap?: ColormapName;
+  bands?: number[];
   info: boolean;
+  histogram?: boolean;
   /** Fitted to the window, or zoomed with the stage centre on image pixel (cx, cy). */
   view: { fit: 'auto' | 'fit' } | { scale: number; cx: number; cy: number };
 }
@@ -28,6 +50,7 @@ declare function acquireVsCodeApi(): {
 declare global {
   interface Window {
     TIFF_WORKER_URL: string;
+    TIFF_JPEG2000_URL: string;
   }
 }
 
@@ -49,6 +72,17 @@ const COARSE_LEVEL_SHARE = 1 / 8;
 const TILE_CACHE_PIXELS = 64 * 1024 * 1024;
 const MAX_ZOOM = 64;
 const ZOOM_STEP = 1.25;
+/** How long an export waits for the view to finish loading. */
+const EXPORT_WAIT_MS = 60000;
+
+const MODEL_NAMES: Record<PageInfo['colorModel'], string> = {
+  gray: 'Grey',
+  rgb: 'RGB',
+  palette: 'Palette',
+  cmyk: 'CMYK',
+  ycbcr: 'YCbCr',
+  lab: 'L*a*b*',
+};
 
 const vscode = acquireVsCodeApi();
 
@@ -58,10 +92,23 @@ const canvas = $<HTMLCanvasElement>('canvas');
 const ctx = canvas.getContext('2d')!;
 const pageGroup = $<HTMLLabelElement>('pageGroup');
 const pageSelect = $<HTMLSelectElement>('page');
+const bandsGroup = $<HTMLDivElement>('bandsGroup');
+const bandsSelect = $<HTMLSelectElement>('bands');
+const bandSelects = ['bandR', 'bandG', 'bandB'].map((id) => $<HTMLSelectElement>(id));
+const colormapGroup = $<HTMLLabelElement>('colormapGroup');
+const colormapSelect = $<HTMLSelectElement>('colormap');
 const toneGroup = $<HTMLLabelElement>('toneGroup');
 const toneSelect = $<HTMLSelectElement>('tone');
 const zoomLabel = $<HTMLSpanElement>('zoomLabel');
+const histToggle = $<HTMLButtonElement>('histToggle');
 const infoToggle = $<HTMLButtonElement>('infoToggle');
+const adjustPanel = $<HTMLElement>('adjust');
+const histCanvas = $<HTMLCanvasElement>('histogram');
+const colorbarCanvas = $<HTMLCanvasElement>('colorbar');
+const rangeMin = $<HTMLInputElement>('rangeMin');
+const rangeMax = $<HTMLInputElement>('rangeMax');
+const rangeAuto = $<HTMLButtonElement>('rangeAuto');
+const statsList = $<HTMLElement>('statsList');
 const infoPanel = $<HTMLElement>('info');
 const progress = $<HTMLDivElement>('progress');
 const progressBar = $<HTMLDivElement>('progressBar');
@@ -69,14 +116,24 @@ const messageBox = $<HTMLDivElement>('message');
 const statusSize = $<HTMLSpanElement>('statusSize');
 const statusProgress = $<HTMLSpanElement>('statusProgress');
 const statusPos = $<HTMLSpanElement>('statusPos');
+const statusGeo = $<HTMLSpanElement>('statusGeo');
 const statusValue = $<HTMLSpanElement>('statusValue');
+
+colormapSelect.replaceChildren(
+  ...COLORMAPS.map((name) => {
+    const option = document.createElement('option');
+    option.value = name;
+    option.textContent = COLORMAP_LABELS[name];
+    return option;
+  }),
+);
 
 interface DisplayTile {
   z: number;
   window: PixelWindow;
   bitmap: ImageBitmap;
   final: boolean;
-  /** Tiles of an older generation (before a tone change) are shown until replaced. */
+  /** Tiles of an older generation (before a display change) are shown until replaced. */
   generation: number;
   used: number;
 }
@@ -87,14 +144,30 @@ let info: FileInfo | undefined;
 /** Rough compressed size of one pixel, to estimate how much a view needs to read. */
 let bytesPerPixel = 1;
 let pageIndex = 0;
-let tone: ToneMode = 'minmax';
+let settings: ViewerSettings = { defaultContrast: 'minmax', defaultColormap: 'grey' };
+/** Identifies this editor to the extension's commands (see data-vscode-context). */
+let panelId = '';
+
+// The user's choices of display, kept across pages; undefined: the page's default.
+/** [] for the page's own colours, [band], or [red, green, blue]. */
+let bands: number[] = [];
+let toneChoice: ToneMode | undefined;
+let colormapChoice: ColormapName | undefined;
+let customRange: [number, number] | null = null;
+/** Min and max as typed, while they do not make a range yet (e.g. a new min above the old max). */
+let rangeDraft = false;
+let histogramOpen = false;
+
+/** Statistics of the samples shown, from the worker, keyed by page and bands. */
+let stats: { key: string; data: ViewStats | null } | undefined;
+let statsRequest = 0;
 
 /** Screen (CSS) pixels per image pixel, and the screen position of the image origin. */
 const view = { scale: 1, tx: 0, ty: 0 };
 /** 'auto': fit but never enlarge; 'fit': fit to window; undefined: user zoom. */
 let fitMode: 'auto' | 'fit' | undefined = 'auto';
 
-/** Changes with the page or tone; rendering results of other generations are stale. */
+/** Changes with the page or the display; rendering results of other generations are stale. */
 let generation = 0;
 const tiles = new Map<string, DisplayTile>();
 let tilePixels = 0;
@@ -108,6 +181,14 @@ let viewLevel = 0;
 let tilesTimer: ReturnType<typeof setTimeout> | undefined;
 let requestCounter = 0;
 let pixelReq = 0;
+/** Pixel readouts awaited by commands, by request id. */
+const pixelWaiters = new Map<number, (values: number[] | null) => void>();
+/** The pixel under the pointer, and its values once read. */
+let pointed: { x: number; y: number; values: number[] | null } | undefined;
+/** The pixel under the pointer when the context menu opened, for its commands. */
+let contextPixel: { x: number; y: number } | undefined;
+/** Called when the view has nothing left to load. */
+const loadWaiters: (() => void)[] = [];
 /**
  * Reads relayed to the extension host, by an id unique for the life of the page,
  * mapped to the worker's own request id. A new worker (after a reload) numbers
@@ -130,6 +211,10 @@ function currentPage(): PageInfo | undefined {
 
 function postToWorker(message: MainToWorker, transfer: Transferable[] = []): void {
   worker?.postMessage(message, transfer);
+}
+
+function notify(message: string): void {
+  vscode.postMessage({ type: 'notice', message });
 }
 
 // ---------------------------------------------------------------------------
@@ -157,7 +242,13 @@ async function start(fileSize: number): Promise<void> {
   worker = undefined;
   hostReads.clear();
   info = undefined;
+  stats = undefined;
+  pointed = undefined;
+  contextPixel = undefined;
+  for (const resolve of pixelWaiters.values()) resolve(null);
+  pixelWaiters.clear();
   clearTiles();
+  drawHistogram();
   showMessage(undefined);
   showProgress(undefined);
   if (fileSize === 0) {
@@ -170,7 +261,7 @@ async function start(fileSize: number): Promise<void> {
     showMessage(`Could not start the decoder: ${String(error)}`);
     return;
   }
-  postToWorker({ type: 'open', fileSize });
+  postToWorker({ type: 'open', fileSize, jpeg2000Url: window.TIFF_JPEG2000_URL });
 }
 
 function clearTiles(): void {
@@ -202,9 +293,7 @@ async function onWorkerMessage(message: WorkerToMain): Promise<void> {
       const saved = restore;
       restore = undefined;
       if (saved) {
-        pageIndex = Number.isInteger(saved.page) ? saved.page : 0;
-        tone = saved.tone === 'percentile' || saved.tone === 'full' ? saved.tone : 'minmax';
-        setInfoVisible(saved.info === true);
+        applySavedDisplay(saved);
       }
       selectPage(Math.max(0, Math.min(pageIndex, info.pages.length - 1)), true);
       if (saved && currentPage()) {
@@ -238,9 +327,23 @@ async function onWorkerMessage(message: WorkerToMain): Promise<void> {
         }
       }
       break;
-    case 'pixel':
+    case 'pixel': {
       if (message.reqId === pixelReq) {
         statusValue.textContent = formatValues(message.values);
+        if (pointed && pointed.x === message.x && pointed.y === message.y) {
+          pointed.values = message.values;
+        }
+      }
+      const waiter = pixelWaiters.get(message.reqId);
+      pixelWaiters.delete(message.reqId);
+      waiter?.(message.values);
+      break;
+    }
+    case 'stats':
+      if (message.reqId === statsRequest) {
+        stats = { key: `${message.page}|${message.bands.join(',')}`, data: message.stats };
+        updateRangeInputs();
+        drawHistogram();
       }
       break;
   }
@@ -308,7 +411,7 @@ function setupPages(): void {
     ...pages.map((page, i) => {
       const option = document.createElement('option');
       option.value = String(i);
-      option.textContent = `${i + 1} / ${pages.length}  (${page.width} × ${page.height})`;
+      option.textContent = `${i + 1} / ${pages.length}${page.name ? ` ${page.name}` : ''}  (${page.width} × ${page.height})`;
       return option;
     }),
   );
@@ -329,15 +432,17 @@ function selectPage(index: number, keepView = false): void {
   clearTiles();
   showMessage(undefined);
 
-  toneGroup.hidden = !page.toneAdjustable;
-  const fullOption = toneSelect.querySelector<HTMLOptionElement>('option[value="full"]')!;
-  fullOption.hidden = !page.fullRangeAvailable;
-  if (tone === 'full' && !page.fullRangeAvailable) {
-    tone = 'minmax';
-  }
-  toneSelect.value = tone;
-
+  stage.dataset.vscodeContext = JSON.stringify({
+    webviewSection: 'image',
+    preventDefaultContextMenuItems: true,
+    tiffPanel: panelId,
+    tiffGeo: page.geo !== null,
+    tiffLatLon: page.geo?.latLon != null,
+  });
   statusSize.textContent = `${page.width} × ${page.height}`;
+  updateDisplayControls();
+  requestStats();
+  drawHistogram();
   renderInfo();
 
   if (!sameSize) {
@@ -350,17 +455,6 @@ function selectPage(index: number, keepView = false): void {
     showProgress(0, 'Loading');
   }
   layout(0);
-}
-
-function setTone(value: ToneMode): void {
-  tone = value;
-  // Keep the tiles on screen until they are replaced; the worker still has the
-  // decoded samples of recent tiles, so this only re-maps colours.
-  generation++;
-  requested = new Map();
-  lastRequest = '';
-  failed.clear();
-  scheduleTiles(0);
 }
 
 function topLevel(page: PageInfo): number {
@@ -493,7 +587,7 @@ function updateTiles(): void {
     list.map((spec) => [spec.id, previous.get(spec.id) ?? { done: 0, total: Math.max(1, estimate(page, spec).tiles) }]),
   );
   updateProgress();
-  postToWorker({ type: 'tiles', generation, page: pageIndex, tone, tiles: list });
+  postToWorker({ type: 'tiles', generation, page: pageIndex, display: displayFor(page), tiles: list });
 }
 
 /**
@@ -535,6 +629,419 @@ function setVisible(visible: boolean): void {
   }
 }
 
+function loading(): boolean {
+  for (const entry of requested.values()) {
+    if (entry.done < entry.total) return true;
+  }
+  return false;
+}
+
+function updateProgress(): void {
+  let done = 0;
+  let total = 0;
+  for (const entry of requested.values()) {
+    done += entry.done;
+    total += entry.total;
+  }
+  showProgress(total && done < total ? done / total : undefined, 'Loading');
+  if (!loading()) {
+    for (const resolve of loadWaiters.splice(0)) resolve();
+  }
+}
+
+/** Resolves when the view has nothing left to load, or after `timeout` ms. */
+function whenLoaded(timeout: number): Promise<void> {
+  clearTimeout(tilesTimer);
+  updateTiles();
+  if (!loading()) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      const i = loadWaiters.indexOf(done);
+      if (i >= 0) loadWaiters.splice(i, 1);
+      resolve();
+    };
+    const timer = setTimeout(done, timeout);
+    loadWaiters.push(done);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Display: bands, colour map, contrast
+// ---------------------------------------------------------------------------
+
+/** How the page is shown: the user's choices where the page allows them, its defaults otherwise. */
+function displayFor(page: PageInfo): DisplaySpec {
+  const shown = validBands(page, bands);
+  const data = isDataView(page, shown);
+  return {
+    bands: shown,
+    tone: effectiveTone(page, shown, toneChoice ?? (data ? settings.defaultContrast : 'full'), customRange),
+    range: customRange,
+    colormap: colormapChoice ?? (data ? settings.defaultColormap : 'grey'),
+  };
+}
+
+function statsKey(page: PageInfo, index = pageIndex): string {
+  return `${index}|${validBands(page, bands).join(',')}`;
+}
+
+/** Statistics of the current view, as the stretch uses them (pooled for an RGB picture). */
+function shownStats(page: PageInfo): { data: ViewStats; stretch: ChannelStats[] } | undefined {
+  const data = stats?.key === statsKey(page) ? stats.data : null;
+  return data ? { data, stretch: data.joint ? [data.joint] : data.channels } : undefined;
+}
+
+/** The values shown as black and white, per colour channel, once known. */
+function currentRanges(page: PageInfo): [number, number][] | undefined {
+  const display = displayFor(page);
+  const known = shownStats(page);
+  if (!known && (display.tone === 'minmax' || display.tone === 'percentile')) {
+    return undefined;
+  }
+  return viewRanges(page, display.bands, display.tone, display.range, known?.stretch ?? []);
+}
+
+function union(ranges: [number, number][]): [number, number] {
+  return [Math.min(...ranges.map((r) => r[0])), Math.max(...ranges.map((r) => r[1]))];
+}
+
+function requestStats(): void {
+  const page = currentPage();
+  if (!page || page.unsupported || !worker) {
+    return;
+  }
+  const key = statsKey(page);
+  if (stats?.key === key) {
+    return;
+  }
+  const shown = validBands(page, bands);
+  if (!isAdjustable(page, shown)) {
+    stats = { key, data: null };
+    return;
+  }
+  postToWorker({ type: 'stats', reqId: ++statsRequest, page: pageIndex, bands: shown });
+}
+
+/** The display changed: render again. The tiles on screen stay until replaced. */
+function displayChanged(delay = 0): void {
+  rangeDraft = false;
+  generation++;
+  requested = new Map();
+  lastRequest = '';
+  failed.clear();
+  updateDisplayControls();
+  requestStats();
+  drawHistogram();
+  scheduleTiles(delay);
+}
+
+function bandLabel(page: PageInfo, band: number): string {
+  const label = page.sampleLabels[band];
+  return label && label !== `S${band}` && label !== 'Value' ? `Band ${band + 1} (${label})` : `Band ${band + 1}`;
+}
+
+/** Sets the options of a select, unless they are the same already (which keeps it open and focused). */
+function setOptions(select: HTMLSelectElement, options: [string, string][]): void {
+  const key = JSON.stringify(options);
+  if (select.dataset.options === key) return;
+  select.dataset.options = key;
+  select.replaceChildren(
+    ...options.map(([value, text]) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = text;
+      return option;
+    }),
+  );
+}
+
+function updateDisplayControls(): void {
+  const page = currentPage();
+  if (!page) {
+    return;
+  }
+  const display = displayFor(page);
+  const shown = display.bands;
+  const choices = selectableBands(page);
+  const natural = page.colorModel !== 'gray' && page.colorModel !== 'palette';
+  bandsGroup.hidden = choices.length < 2;
+  if (!bandsGroup.hidden) {
+    setOptions(bandsSelect, [
+      ...(natural ? [['natural', MODEL_NAMES[page.colorModel]] as [string, string]] : []),
+      ...choices.map((b): [string, string] => [`b${b}`, bandLabel(page, b)]),
+      ['composite', 'RGB composite'],
+    ]);
+    bandsSelect.value =
+      shown.length === 3 ? 'composite' : shown.length === 1 ? `b${shown[0]}` : natural ? 'natural' : `b${choices[0]}`;
+    bandSelects.forEach((select, c) => {
+      select.hidden = shown.length !== 3;
+      if (!select.hidden) {
+        setOptions(select, choices.map((b): [string, string] => [String(b), bandLabel(page, b)]));
+        select.value = String(shown[c]);
+      }
+    });
+  }
+  colormapGroup.hidden = viewModel(page, shown) !== 'gray';
+  colormapSelect.value = display.colormap;
+
+  const adjustable = isAdjustable(page, shown);
+  toneGroup.hidden = !adjustable;
+  toneSelect.querySelector<HTMLOptionElement>('option[value="full"]')!.hidden = !fullRange(page, shown);
+  toneSelect.value = display.tone;
+  histToggle.hidden = !adjustable;
+  histToggle.setAttribute('aria-pressed', String(histogramOpen));
+  adjustPanel.hidden = !adjustable || !histogramOpen;
+  updateRangeInputs();
+}
+
+function updateRangeInputs(): void {
+  const page = currentPage();
+  if (!page || adjustPanel.hidden) {
+    return;
+  }
+  const ranges = currentRanges(page);
+  const range = ranges && union(ranges);
+  for (const input of [rangeMin, rangeMax]) {
+    if (!rangeDraft && document.activeElement !== input) {
+      input.value = range ? formatNumber(input === rangeMin ? range[0] : range[1]) : '';
+    }
+    input.setAttribute('aria-invalid', String(rangeDraft));
+  }
+  rangeAuto.disabled = toneChoice === undefined;
+
+  // Statistics of each channel shown: a column per colour, or one for a single band.
+  const known = shownStats(page);
+  const cell = (tag: 'th' | 'td', content: string) => {
+    const element = document.createElement(tag);
+    element.textContent = content;
+    return element;
+  };
+  const rows: HTMLTableRowElement[] = [];
+  if (known) {
+    const shown = displayFor(page).bands;
+    const { channels } = known.data;
+    if (channels.length > 1) {
+      const head = document.createElement('tr');
+      head.append(
+        cell('th', ''),
+        ...channels.map((_, i) => cell('th', shown.length ? `${['Red', 'Green', 'Blue'][i]} (${shown[i] + 1})` : page.sampleLabels[i])),
+      );
+      rows.push(head);
+    } else if (shown.length) {
+      const head = document.createElement('tr');
+      head.append(cell('th', ''), cell('th', bandLabel(page, shown[0])));
+      rows.push(head);
+    }
+    for (const [label, key] of [['Min', 'min'], ['Max', 'max'], ['2%', 'p02'], ['98%', 'p98']] as const) {
+      const row = document.createElement('tr');
+      row.append(cell('th', label), ...channels.map((c) => cell('td', formatNumber(c[key]))));
+      rows.push(row);
+    }
+  }
+  statsList.replaceChildren(...rows);
+}
+
+function setCustomRange(range: [number, number], delay: number): void {
+  customRange = range;
+  toneChoice = 'custom';
+  displayChanged(delay);
+}
+
+function setHistogramOpen(open: boolean): void {
+  histogramOpen = open;
+  updateDisplayControls();
+  drawHistogram();
+  scheduleSave();
+}
+
+// ---------------------------------------------------------------------------
+// Histogram
+// ---------------------------------------------------------------------------
+
+/** Value range of the histogram's horizontal axis, as last drawn. */
+let histAxis: { lo: number; hi: number; width: number } | undefined;
+let histDrag: { mode: 'lo' | 'hi' | 'new'; anchor: number; range: [number, number] | undefined; id: number } | undefined;
+
+const CHANNEL_COLOURS = ['rgba(255, 70, 70, 0.6)', 'rgba(60, 200, 60, 0.6)', 'rgba(70, 120, 255, 0.6)'];
+
+function sizeCanvas(c: HTMLCanvasElement): CanvasRenderingContext2D {
+  const dpr = devicePixelRatio;
+  const w = Math.max(1, Math.round(c.clientWidth * dpr));
+  const h = Math.max(1, Math.round(c.clientHeight * dpr));
+  if (c.width !== w || c.height !== h) {
+    c.width = w;
+    c.height = h;
+  }
+  const g = c.getContext('2d')!;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, c.clientWidth, c.clientHeight);
+  return g;
+}
+
+function drawHistogram(): void {
+  if (adjustPanel.hidden) {
+    return;
+  }
+  const page = currentPage();
+  const g = sizeCanvas(histCanvas);
+  const bar = sizeCanvas(colorbarCanvas);
+  const known = page && shownStats(page);
+  const ranges = page && currentRanges(page);
+  histAxis = undefined;
+  if (!page || !known) {
+    return;
+  }
+  const { data } = known;
+  const width = histCanvas.clientWidth;
+  const height = histCanvas.clientHeight;
+  const range = ranges ? union(ranges) : ([data.lo, data.hi] as [number, number]);
+  let lo = Math.min(data.lo, range[0]);
+  let hi = Math.max(data.hi, range[1]);
+  if (hi <= lo) {
+    lo -= 0.5;
+    hi += 0.5;
+  }
+  histAxis = { lo, hi, width };
+  const xOf = (v: number) => ((v - lo) / (hi - lo)) * width;
+  const style = getComputedStyle(document.body);
+  const foreground = style.getPropertyValue('--vscode-foreground').trim() || '#cccccc';
+
+  const display = displayFor(page);
+  const grey = viewModel(page, display.bands) === 'gray';
+  const lut = grey && display.colormap !== 'grey' ? colormapLut(display.colormap) : null;
+  const bins = data.bins[0]?.length ?? 0;
+  const step = (data.hi - data.lo) / Math.max(1, bins);
+  const peak = Math.sqrt(Math.max(1, ...data.bins.flat()));
+  data.bins.forEach((counts, c) => {
+    for (let i = 0; i < bins; i++) {
+      if (!counts[i]) continue;
+      const x0 = xOf(data.lo + i * step);
+      const x1 = step > 0 ? xOf(data.lo + (i + 1) * step) : x0 + 2;
+      const h = (Math.sqrt(counts[i]) / peak) * (height - 2);
+      if (data.bins.length > 1) {
+        g.fillStyle = CHANNEL_COLOURS[c];
+      } else if (lut && ranges) {
+        const [r0, r1] = ranges[0];
+        const t = r1 > r0 ? (data.lo + (i + 0.5) * step - r0) / (r1 - r0) : 0.5;
+        const j = Math.max(0, Math.min(255, Math.round(t * 255))) * 3;
+        g.fillStyle = `rgb(${lut[j]}, ${lut[j + 1]}, ${lut[j + 2]})`;
+      } else {
+        g.fillStyle = foreground;
+        g.globalAlpha = 0.7;
+      }
+      g.fillRect(x0, height - h, Math.max(1, x1 - x0), h);
+      g.globalAlpha = 1;
+    }
+  });
+  if (!ranges) {
+    return;
+  }
+  // Values outside the range are dimmed; the range's ends are marked.
+  g.fillStyle = 'rgba(128, 128, 128, 0.25)';
+  g.fillRect(0, 0, Math.max(0, xOf(range[0])), height);
+  g.fillRect(xOf(range[1]), 0, Math.max(0, width - xOf(range[1])), height);
+  const distinct = ranges.some((r) => r[0] !== range[0] || r[1] !== range[1]);
+  (distinct ? ranges : [range]).forEach((r, c) => {
+    g.strokeStyle = distinct ? CHANNEL_COLOURS[c].replace('0.6', '1') : foreground;
+    g.lineWidth = 1.5;
+    for (const v of r) {
+      const x = Math.round(xOf(v)) + 0.5;
+      g.beginPath();
+      g.moveTo(x, 0);
+      g.lineTo(x, height);
+      g.stroke();
+    }
+  });
+  // The colours of a grey view along the axis.
+  if (grey) {
+    const [r0, r1] = ranges[0];
+    const barWidth = colorbarCanvas.clientWidth;
+    const gradient = lut ?? colormapLut('grey');
+    const inverted = page.photometric === 'WhiteIsZero' && display.bands.length === 0;
+    for (let x = 0; x < barWidth; x++) {
+      const v = lo + ((x + 0.5) / barWidth) * (hi - lo);
+      let t = r1 > r0 ? (v - r0) / (r1 - r0) : 0.5;
+      if (inverted) t = 1 - t;
+      const j = Math.max(0, Math.min(255, Math.round(t * 255))) * 3;
+      bar.fillStyle = `rgb(${gradient[j]}, ${gradient[j + 1]}, ${gradient[j + 2]})`;
+      bar.fillRect(x, 0, 1, colorbarCanvas.clientHeight);
+    }
+  }
+}
+
+function histValue(event: PointerEvent): number | undefined {
+  if (!histAxis) return undefined;
+  const rect = histCanvas.getBoundingClientRect();
+  const x = Math.max(0, Math.min(histAxis.width, event.clientX - rect.left));
+  return histAxis.lo + (x / histAxis.width) * (histAxis.hi - histAxis.lo);
+}
+
+/** The end of the range near the pointer, if any. */
+function histHandle(event: PointerEvent, range: [number, number] | undefined): 'lo' | 'hi' | undefined {
+  if (!histAxis || !range) return undefined;
+  const rect = histCanvas.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const xOf = (v: number) => ((v - histAxis!.lo) / (histAxis!.hi - histAxis!.lo)) * histAxis!.width;
+  const dLo = Math.abs(x - xOf(range[0]));
+  const dHi = Math.abs(x - xOf(range[1]));
+  if (Math.min(dLo, dHi) > 6) return undefined;
+  return dLo <= dHi ? 'lo' : 'hi';
+}
+
+histCanvas.addEventListener('pointerdown', (event) => {
+  const page = currentPage();
+  const v = histValue(event);
+  if (!page || v === undefined || event.button !== 0) return;
+  const ranges = currentRanges(page);
+  const range = ranges && union(ranges);
+  histDrag = { mode: histHandle(event, range) ?? 'new', anchor: v, range, id: event.pointerId };
+  histCanvas.setPointerCapture(event.pointerId);
+});
+
+histCanvas.addEventListener('pointermove', (event) => {
+  const page = currentPage();
+  if (!histDrag || histDrag.id !== event.pointerId) {
+    histCanvas.style.cursor = page && histHandle(event, currentRanges(page) && union(currentRanges(page)!)) ? 'ew-resize' : 'crosshair';
+    return;
+  }
+  const v = histValue(event);
+  if (v === undefined) return;
+  const [lo, hi] = histDrag.range ?? [v, v];
+  const next: [number, number] =
+    histDrag.mode === 'lo' ? [Math.min(v, hi), hi] : histDrag.mode === 'hi' ? [lo, Math.max(v, lo)] : [Math.min(histDrag.anchor, v), Math.max(histDrag.anchor, v)];
+  if (next[1] > next[0]) {
+    setCustomRange(next, 40);
+  }
+});
+
+const endHistDrag = (event: PointerEvent) => {
+  if (histDrag?.id === event.pointerId) histDrag = undefined;
+};
+histCanvas.addEventListener('pointerup', endHistDrag);
+histCanvas.addEventListener('pointercancel', endHistDrag);
+
+for (const input of [rangeMin, rangeMax]) {
+  input.addEventListener('change', () => {
+    const lo = Number(rangeMin.value);
+    const hi = Number(rangeMax.value);
+    if (rangeMin.value.trim() !== '' && rangeMax.value.trim() !== '' && Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+      setCustomRange([lo, hi], 0);
+    } else {
+      // Not a range (yet): keep what was typed until the other end is changed too.
+      rangeDraft = true;
+      updateRangeInputs();
+    }
+  });
+}
+
+rangeAuto.addEventListener('click', () => {
+  toneChoice = undefined;
+  displayChanged();
+});
+
 // ---------------------------------------------------------------------------
 // Saved view state
 // ---------------------------------------------------------------------------
@@ -551,8 +1058,12 @@ function saveState(): void {
   }
   vscode.setState({
     page: pageIndex,
-    tone,
+    tone: toneChoice,
+    range: customRange,
+    colormap: colormapChoice,
+    bands,
     info: !infoPanel.hidden,
+    histogram: histogramOpen,
     view: fitMode
       ? { fit: fitMode }
       : {
@@ -561,6 +1072,17 @@ function saveState(): void {
           cy: (stage.clientHeight / 2 - view.ty) / view.scale,
         },
   });
+}
+
+function applySavedDisplay(saved: SavedState): void {
+  pageIndex = Number.isInteger(saved.page) ? saved.page : 0;
+  toneChoice = ['minmax', 'percentile', 'full', 'custom'].includes(saved.tone as string) ? saved.tone : undefined;
+  const range = saved.range;
+  customRange = Array.isArray(range) && range.length === 2 && range.every(Number.isFinite) && range[1] > range[0] ? [range[0], range[1]] : null;
+  colormapChoice = isColormap(saved.colormap) ? saved.colormap : undefined;
+  bands = Array.isArray(saved.bands) && saved.bands.every(Number.isInteger) ? saved.bands.slice(0, 3) : [];
+  histogramOpen = saved.histogram === true;
+  setInfoVisible(saved.info === true);
 }
 
 function applySavedView(saved: SavedState['view'] | undefined): void {
@@ -576,16 +1098,6 @@ function applySavedView(saved: SavedState['view'] | undefined): void {
     view.ty = stage.clientHeight / 2 - saved.cy * view.scale;
   }
   layout(0);
-}
-
-function updateProgress(): void {
-  let done = 0;
-  let total = 0;
-  for (const entry of requested.values()) {
-    done += entry.done;
-    total += entry.total;
-  }
-  showProgress(total && done < total ? done / total : undefined, 'Loading');
 }
 
 // ---------------------------------------------------------------------------
@@ -677,6 +1189,21 @@ function checkerPattern(): CanvasPattern {
   return checker;
 }
 
+/** Tiles that draw `visible`, coarse levels first and finer ones on top. */
+function tilesToDraw(visible: PixelWindow): DisplayTile[] {
+  // Finer tiles than the view needs (left from zooming in) are drawn too, down to two levels below.
+  return [...tiles.values()]
+    .filter(
+      (t) =>
+        t.z >= viewLevel - 2 &&
+        t.window[0] < visible[2] &&
+        t.window[2] > visible[0] &&
+        t.window[1] < visible[3] &&
+        t.window[3] > visible[1],
+    )
+    .sort((a, b) => b.z - a.z || a.generation - b.generation);
+}
+
 function draw(): void {
   const dpr = devicePixelRatio;
   const width = Math.round(stage.clientWidth * dpr);
@@ -695,24 +1222,12 @@ function draw(): void {
   if (!visible) {
     return;
   }
-  // Coarse levels first, finer ones on top. Finer tiles than the view needs
-  // (left from zooming in) are drawn too, down to two levels below.
-  const shown = [...tiles.values()]
-    .filter(
-      (t) =>
-        t.z >= viewLevel - 2 &&
-        t.window[0] < visible[2] &&
-        t.window[2] > visible[0] &&
-        t.window[1] < visible[3] &&
-        t.window[3] > visible[1],
-    )
-    .sort((a, b) => b.z - a.z || a.generation - b.generation);
   if (page.hasAlpha) {
     const [x0, y0, x1, y1] = deviceRect(page, [0, 0, page.width, page.height]);
     ctx.fillStyle = checkerPattern();
     ctx.fillRect(Math.max(0, x0), Math.max(0, y0), Math.min(width, x1) - Math.max(0, x0), Math.min(height, y1) - Math.max(0, y0));
   }
-  for (const tile of shown) {
+  for (const tile of tilesToDraw(visible)) {
     tile.used = ++drawCounter;
     drawTile(page, tile, width, height);
   }
@@ -759,6 +1274,134 @@ function drawTile(page: PageInfo, tile: DisplayTile, width: number, height: numb
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(tile.bitmap, sx0, sy0, sx1 - sx0, sy1 - sy0, cx0, cy0, cx1 - cx0, cy1 - cy0);
 }
+
+// ---------------------------------------------------------------------------
+// Copy and export
+// ---------------------------------------------------------------------------
+
+/** Exact sample values of a pixel, read by the worker. */
+async function pixelValues(x: number, y: number): Promise<number[] | null> {
+  if (pointed?.x === x && pointed.y === y && pointed.values) {
+    return pointed.values;
+  }
+  // The worker drops readouts overtaken by newer ones (the pointer moved on); ask again then.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const reqId = ++requestCounter;
+    const values = await new Promise<number[] | null>((resolve) => {
+      pixelWaiters.set(reqId, resolve);
+      postToWorker({ type: 'pixel', reqId, page: pageIndex, x, y });
+    });
+    if (values || !worker) return values;
+  }
+  return null;
+}
+
+async function runCommand(command: ViewerCommand): Promise<void> {
+  if (command === 'exportView') {
+    await exportView();
+    return;
+  }
+  const page = currentPage();
+  const target = contextPixel ?? (pointed && { x: pointed.x, y: pointed.y });
+  if (!page || !target) {
+    notify('Point at a pixel of the image first.');
+    return;
+  }
+  const { x, y } = target;
+  const map = page.geo ? pixelToMap(page.geo, x + 0.5, y + 0.5) : undefined;
+  let text: string;
+  switch (command) {
+    case 'copyValue': {
+      const values = await pixelValues(x, y);
+      if (!values) {
+        notify(`The value of pixel ${x}, ${y} could not be read.`);
+        return;
+      }
+      text = values.map(formatNumber).join(', ');
+      break;
+    }
+    case 'copyPosition':
+      text = `${x}, ${y}`;
+      break;
+    case 'copyMapCoordinates':
+      if (!page.geo || !map) {
+        notify('This image has no map coordinates.');
+        return;
+      }
+      text = formatMap(page.geo, map);
+      break;
+    case 'copyLatLon': {
+      const latLon = map && mapToLatLon(page.geo!.latLon, map[0], map[1]);
+      if (!latLon) {
+        notify('The latitude and longitude of this image are not known.');
+        return;
+      }
+      text = `${latLon[0].toFixed(6)}, ${latLon[1].toFixed(6)}`;
+      break;
+    }
+  }
+  vscode.postMessage({ type: 'copy', text });
+}
+
+/**
+ * Saves the image area in view as a PNG, at the detail shown (never enlarged:
+ * zoomed in past 100%, at the image's own resolution), with transparency, and
+ * with a world file when the image has map coordinates.
+ */
+async function exportView(): Promise<void> {
+  const page = currentPage();
+  if (!page || page.unsupported) {
+    notify('There is no image to export.');
+    return;
+  }
+  await whenLoaded(EXPORT_WAIT_MS);
+  const visible = visibleWindow(page);
+  if (!visible || currentPage() !== page) {
+    notify('There is no image in view to export.');
+    return;
+  }
+  const scale = Math.min(1, view.scale * devicePixelRatio);
+  const width = Math.max(1, Math.round((visible[2] - visible[0]) * scale));
+  const height = Math.max(1, Math.round((visible[3] - visible[1]) * scale));
+  const sx = width / (visible[2] - visible[0]);
+  const sy = height / (visible[3] - visible[1]);
+  const out = new OffscreenCanvas(width, height);
+  const g = out.getContext('2d')!;
+  g.imageSmoothingQuality = 'high';
+  for (const tile of tilesToDraw(visible)) {
+    const x0 = Math.round((tile.window[0] - visible[0]) * sx);
+    const y0 = Math.round((tile.window[1] - visible[1]) * sy);
+    const x1 = Math.round((tile.window[2] - visible[0]) * sx);
+    const y1 = Math.round((tile.window[3] - visible[1]) * sy);
+    if (page.hasAlpha && tile.final) g.clearRect(x0, y0, x1 - x0, y1 - y0);
+    g.imageSmoothingEnabled = !(tile.z === 0 && scale >= 1);
+    g.drawImage(tile.bitmap, x0, y0, x1 - x0, y1 - y0);
+  }
+  const blob = await out.convertToBlob({ type: 'image/png' });
+  const data = new Uint8Array(await blob.arrayBuffer());
+  const stem = fileName.replace(/\.[^.]*$/, '') || 'image';
+  const name = `${stem}${info!.pages.length > 1 ? `-page${pageIndex + 1}` : ''}.png`;
+  let worldFile: string | undefined;
+  if (page.geo) {
+    // Pixel sizes and rotation, then the map position of the centre of the first pixel.
+    const t = page.geo.transform;
+    const cx = visible[0] + 0.5 / sx;
+    const cy = visible[1] + 0.5 / sy;
+    worldFile = [t[1] / sx, t[4] / sx, t[2] / sy, t[5] / sy, t[0] + t[1] * cx + t[2] * cy, t[3] + t[4] * cx + t[5] * cy]
+      .map((v) => String(v))
+      .join('\n');
+  }
+  vscode.postMessage({ type: 'export', data, name, worldFile });
+}
+
+document.addEventListener('copy', (event) => {
+  // Selected text (e.g. in the info panel) is copied as usual; otherwise the values under the pointer.
+  if (window.getSelection()?.toString() || !pointed?.values || !event.clipboardData) {
+    return;
+  }
+  event.clipboardData.setData('text/plain', pointed.values.map(formatNumber).join(', '));
+  event.preventDefault();
+});
 
 // ---------------------------------------------------------------------------
 // UI helpers
@@ -837,6 +1480,7 @@ function renderInfo(): void {
     ['Pages', String(info.pages.length)],
   ];
   const pageRows: [string, string][] = [
+    ...(page.name ? [['Name', page.name] as [string, string]] : []),
     ['Dimensions', `${page.width} × ${page.height}`],
     ['Samples per pixel', `${page.samplesPerPixel} (${page.sampleLabels.join(', ')})`],
     ['Bits per sample', page.bitsPerSample.join(', ')],
@@ -852,9 +1496,28 @@ function renderInfo(): void {
   if (page.noData !== null) {
     pageRows.push(['NoData', String(page.noData)]);
   }
+  const geoRows: [string, string][] = [];
+  if (page.geo) {
+    const { geo } = page;
+    const t = geo.transform;
+    const unit = { metre: ' m', foot: ' ft', 'US survey foot': ' US ft', degree: '°', '': '' }[geo.units];
+    geoRows.push(['Coordinate system', [geo.crs, geo.crsName].filter(Boolean).join(', ') || 'Not given']);
+    if (t[2] === 0 && t[4] === 0) {
+      geoRows.push(['Pixel size', `${formatNumber(t[1])} × ${formatNumber(Math.abs(t[5]))}${unit}`]);
+    } else {
+      geoRows.push(['Pixel size', 'Rotated or sheared grid']);
+    }
+    geoRows.push(['Top left corner', formatMap(geo, [t[0], t[3]])]);
+    const centre = pixelToMap(geo, page.width / 2, page.height / 2);
+    const latLon = mapToLatLon(geo.latLon, centre[0], centre[1]);
+    if (latLon && geo.latLon?.kind !== 'geographic') {
+      geoRows.push(['Centre', formatLatLon(latLon)]);
+    }
+  }
   infoPanel.replaceChildren(
     ...section('File', fileRows),
     ...section(info.pages.length > 1 ? `Page ${pageIndex + 1}` : 'Image', pageRows),
+    ...(geoRows.length ? section('Georeferencing', geoRows) : []),
     ...(page.tags.length ? section('Tags', page.tags) : []),
   );
 }
@@ -878,6 +1541,18 @@ let drag: { x: number; y: number; id: number } | undefined;
 function stagePoint(event: MouseEvent): [number, number] {
   const rect = stage.getBoundingClientRect();
   return [event.clientX - rect.left, event.clientY - rect.top];
+}
+
+/** The image pixel under a pointer event, if any. */
+function pixelUnder(event: MouseEvent): { x: number; y: number } | undefined {
+  const page = currentPage();
+  if (!page || page.unsupported) {
+    return undefined;
+  }
+  const [px, py] = stagePoint(event);
+  const x = Math.floor((px - view.tx) / view.scale);
+  const y = Math.floor((py - view.ty) / view.scale);
+  return x >= 0 && y >= 0 && x < page.width && y < page.height ? { x, y } : undefined;
 }
 
 stage.addEventListener(
@@ -934,8 +1609,15 @@ stage.addEventListener('pointerup', endDrag);
 stage.addEventListener('pointercancel', endDrag);
 stage.addEventListener('pointerleave', () => {
   statusPos.textContent = '';
+  statusGeo.textContent = '';
   statusValue.textContent = '';
   pixelReq = 0;
+  pointed = undefined;
+});
+stage.addEventListener('contextmenu', (event) => {
+  // VS Code shows the menu (see data-vscode-context); its commands act on this pixel.
+  contextPixel = pixelUnder(event);
+  updatePointerReadout(event);
 });
 
 stage.addEventListener('dblclick', (event) => {
@@ -952,22 +1634,28 @@ function updatePointerReadout(event: MouseEvent): void {
   if (!page || page.unsupported) {
     return;
   }
-  const [px, py] = stagePoint(event);
-  const x = Math.floor((px - view.tx) / view.scale);
-  const y = Math.floor((py - view.ty) / view.scale);
-  if (x < 0 || y < 0 || x >= page.width || y >= page.height) {
+  const pixel = pixelUnder(event);
+  if (!pixel) {
     statusPos.textContent = '';
+    statusGeo.textContent = '';
     statusValue.textContent = '';
     pixelReq = 0;
+    pointed = undefined;
+    return;
+  }
+  const { x, y } = pixel;
+  if (pointed?.x === x && pointed.y === y) {
     return;
   }
   statusPos.textContent = `x ${x}, y ${y}`;
+  statusGeo.textContent = page.geo ? describeLocation(page.geo, x, y) : '';
+  pointed = { x, y, values: null };
   pixelReq = ++requestCounter;
   postToWorker({ type: 'pixel', reqId: pixelReq, page: pageIndex, x, y });
 }
 
 document.addEventListener('keydown', (event) => {
-  if (event.target instanceof HTMLSelectElement || event.altKey) {
+  if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement || event.altKey) {
     return;
   }
   const mod = event.ctrlKey || event.metaKey;
@@ -999,6 +1687,11 @@ document.addEventListener('keydown', (event) => {
     case 'I':
       if (mod) handled = false;
       else toggleInfo();
+      break;
+    case 'h':
+    case 'H':
+      if (mod || histToggle.hidden) handled = false;
+      else setHistogramOpen(!histogramOpen);
       break;
     case 'ArrowLeft':
     case 'ArrowRight':
@@ -1035,11 +1728,61 @@ $('zoomOut').addEventListener('click', () => zoomTo(view.scale / ZOOM_STEP));
 $('fit').addEventListener('click', () => setFit('fit'));
 $('actual').addEventListener('click', () => zoomTo(1));
 infoToggle.addEventListener('click', toggleInfo);
+histToggle.addEventListener('click', () => setHistogramOpen(!histogramOpen));
 pageSelect.addEventListener('change', () => selectPage(Number(pageSelect.value)));
-toneSelect.addEventListener('change', () => setTone(toneSelect.value as ToneMode));
+
+toneSelect.addEventListener('change', () => {
+  const page = currentPage();
+  const value = toneSelect.value as ToneMode;
+  if (value === 'custom' && page) {
+    // Start from the range shown now.
+    const ranges = currentRanges(page);
+    customRange = customRange ?? (ranges ? union(ranges) : null);
+    if (!histogramOpen) setHistogramOpen(true);
+  }
+  toneChoice = value;
+  displayChanged();
+});
+
+colormapSelect.addEventListener('change', () => {
+  colormapChoice = colormapSelect.value as ColormapName;
+  displayChanged();
+});
+
+bandsSelect.addEventListener('change', () => {
+  const page = currentPage();
+  if (!page) return;
+  const value = bandsSelect.value;
+  if (value === 'natural') {
+    bands = [];
+  } else if (value === 'composite') {
+    const choices = selectableBands(page);
+    const shown = validBands(page, bands);
+    bands =
+      shown.length === 3
+        ? shown
+        : page.colorModel === 'rgb' || page.colorModel === 'ycbcr' || page.colorModel === 'lab'
+          ? [0, 1, 2]
+          : [0, 1, 2].map((i) => choices[Math.min(i, choices.length - 1)]);
+  } else {
+    bands = [Number(value.slice(1))];
+  }
+  displayChanged();
+});
+
+for (const select of bandSelects) {
+  select.addEventListener('change', () => {
+    bands = bandSelects.map((s) => Number(s.value));
+    displayChanged();
+  });
+}
 
 new ResizeObserver(() => layout()).observe(stage);
-new MutationObserver(() => draw()).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+new ResizeObserver(() => drawHistogram()).observe(histCanvas);
+new MutationObserver(() => {
+  draw();
+  drawHistogram();
+}).observe(document.body, { attributes: true, attributeFilter: ['class'] });
 
 // ---------------------------------------------------------------------------
 // Extension host messages
@@ -1050,6 +1793,8 @@ window.addEventListener('message', (event: MessageEvent<HostToWebview>) => {
   switch (message.type) {
     case 'init':
       fileName = message.fileName;
+      settings = message.settings;
+      panelId = message.panelId;
       void start(message.fileSize);
       break;
     case 'reload':
@@ -1079,6 +1824,13 @@ window.addEventListener('message', (event: MessageEvent<HostToWebview>) => {
     }
     case 'visibility':
       setVisible(message.visible);
+      break;
+    case 'settings':
+      settings = message.settings;
+      if (currentPage()) displayChanged();
+      break;
+    case 'command':
+      void runCommand(message.command);
       break;
   }
 });

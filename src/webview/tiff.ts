@@ -1,7 +1,19 @@
 import { addDecoder, BaseDecoder, GeoTIFF, getDecoder, type GeoTIFFImage } from 'geotiff';
 // Not exported from the package entry point.
 import { getDecoderParameters } from '../../node_modules/geotiff/dist-module/compression/index.js';
-import { AVERAGE_LIMIT, type FileInfo, type LevelInfo, type PageInfo, type PixelWindow, type ToneMode } from '../shared/protocol';
+import { colormapLut, type ColormapName } from '../shared/colormaps';
+import { colorSamples, validBands, viewModel } from '../shared/display';
+import {
+  AVERAGE_LIMIT,
+  type ChannelStats,
+  type ColorModel,
+  type FileInfo,
+  type GeoInfo,
+  type LatLonConversion,
+  type LevelInfo,
+  type PageInfo,
+  type PixelWindow,
+} from '../shared/protocol';
 import { decodeCcitt } from './ccitt';
 import { JpegDecoder, usesNativeJpeg } from './jpeg';
 import type { MessageSource } from './messageSource';
@@ -47,6 +59,8 @@ const enum Tag {
   ModelTiepoint = 33922,
   ModelTransformation = 34264,
   GeoKeyDirectory = 34735,
+  GeoDoubleParams = 34736,
+  GeoAsciiParams = 34737,
 }
 
 const COMPRESSION_NAMES: Record<number, string> = {
@@ -183,13 +197,11 @@ export function registerDecoders(): void {
   );
 }
 
-type ColorKind = 'gray' | 'rgb' | 'palette' | 'cmyk' | 'ycbcr' | 'lab';
+type ColorKind = ColorModel;
 
-interface Stats {
-  min: number;
-  max: number;
-  p02: number;
-  p98: number;
+/** Statistics of one sample, with its values (finite, not NoData) from an overview, sorted. */
+export interface SampleStats extends ChannelStats {
+  sorted: Float32Array;
 }
 
 /** Everything the worker needs to decode and colourise one page (not sent to the UI). */
@@ -204,7 +216,10 @@ export interface Page {
   bits: number;
   format: number;
   colorMap?: ArrayLike<number>;
-  stats?: Stats;
+  /** Statistics of the samples, by sample index, computed when a view needs them. */
+  sampleStats: Map<number, SampleStats>;
+  /** The three samples of an RGB page pooled. */
+  jointStats?: SampleStats;
   /**
    * NoData as decoded samples hold it: cast to the sample type, as GDAL does, so
    * that float32 data tagged "-3.4028235e+38" (float32's minimum, written short) matches.
@@ -524,7 +539,6 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
   }
 
   const noData = image.getGDALNoData();
-  const toneAdjustable = (kind === 'gray' || kind === 'rgb') && !(format === 1 && bits <= 8);
 
   const tags: [string, string][] = [];
   const addText = async (label: string, id: number) => {
@@ -556,24 +570,7 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
     tags.push(['Predictor', predictor === 2 ? 'Horizontal differencing' : predictor === 3 ? 'Floating point' : String(predictor)]);
   }
   const fd = image.getFileDirectory();
-  if (
-    fd.hasTag(Tag.GeoKeyDirectory) ||
-    fd.hasTag(Tag.ModelTiepoint) ||
-    fd.hasTag(Tag.ModelPixelScale) ||
-    fd.hasTag(Tag.ModelTransformation)
-  ) {
-    let geo = 'Yes';
-    try {
-      const keys = image.getGeoKeys() as Record<string, unknown> | null;
-      const epsg = keys?.ProjectedCSTypeGeoKey ?? keys?.GeographicTypeGeoKey;
-      if (typeof epsg === 'number' && epsg > 0 && epsg < 32767) {
-        geo = `EPSG:${epsg}`;
-      }
-    } catch {
-      // Malformed GeoKeyDirectory; keep "Yes".
-    }
-    tags.push(['GeoTIFF', geo]);
-  }
+  const geo = await readGeo(image);
 
   const compressionName = COMPRESSION_NAMES[compression] ?? `Unknown (${compression})`;
   const info: PageInfo = {
@@ -582,8 +579,11 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
     height: image.getHeight(),
     samplesPerPixel: spp,
     bitsPerSample,
+    sampleFormatCode: format,
     sampleFormat: SAMPLE_FORMAT_NAMES[format] ?? String(format),
     photometric: PHOTOMETRIC_NAMES[photometric] ?? `Unknown (${photometric})`,
+    colorModel: kind,
+    alphaSample: hasAlpha ? alphaIndex : null,
     compression: compressionName,
     planar: planar === 2 ? 'Separate planes' : 'Contiguous (chunky)',
     layout: tiled
@@ -593,9 +593,8 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
     noData,
     levels: [],
     averaged: kind !== 'palette',
-    toneAdjustable,
-    fullRangeAvailable: toneAdjustable && format !== 3,
     sampleLabels: labels,
+    geo,
     tags,
   };
   const unsupportedSamples = describeUnsupportedSamples(format, bitsPerSample);
@@ -620,8 +619,142 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
     bits,
     format,
     colorMap,
+    sampleStats: new Map(),
     noDataSample: noData === null ? null : format === 3 && bits === 32 ? Math.fround(noData) : noData,
     noDataValue: noData === null ? null : Math.fround(noData),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Georeferencing (GeoTIFF)
+// ---------------------------------------------------------------------------
+
+const enum GeoKey {
+  ModelType = 1024,
+  RasterType = 1025,
+  Citation = 1026,
+  GeographicType = 2048,
+  GeogCitation = 2049,
+  GeogAngularUnits = 2054,
+  ProjectedCSType = 3072,
+  PCSCitation = 3073,
+  Projection = 3074,
+  ProjLinearUnits = 3076,
+}
+
+/** The GeoKeyDirectory (tag 34735) as key → value; values stored in other tags are looked up. */
+async function readGeoKeys(image: GeoTIFFImage): Promise<Map<number, number | string>> {
+  const keys = new Map<number, number | string>();
+  const directory = toArray(await tagValue(image, Tag.GeoKeyDirectory));
+  const count = Math.min(directory[3] ?? 0, Math.floor((directory.length - 4) / 4));
+  let doubles: number[] | undefined;
+  let ascii: string | undefined;
+  for (let i = 0; i < count; i++) {
+    const [key, location, length, offset] = directory.slice(4 + i * 4, 8 + i * 4);
+    if (location === 0) {
+      keys.set(key, offset);
+    } else if (location === Tag.GeoDoubleParams) {
+      doubles ??= toArray(await tagValue(image, Tag.GeoDoubleParams));
+      if (offset < doubles.length) keys.set(key, doubles[offset]);
+    } else if (location === Tag.GeoAsciiParams) {
+      const text = await tagValue(image, Tag.GeoAsciiParams);
+      ascii ??= typeof text === 'string' ? text : '';
+      // Strings end with "|".
+      keys.set(key, ascii.slice(offset, offset + length).replace(/\|$/, '').trim());
+    }
+  }
+  return keys;
+}
+
+const UNITS: Record<number, GeoInfo['units']> = { 9001: 'metre', 9002: 'foot', 9003: 'US survey foot', 9102: 'degree' };
+
+/**
+ * Projected systems whose map coordinates convert to latitude and longitude
+ * here: Web Mercator, and UTM zones on datums within about a metre of WGS 84.
+ */
+function latLonConversion(keys: Map<number, number | string>, geographic: boolean): LatLonConversion | null {
+  const num = (key: number) => (typeof keys.get(key) === 'number' ? (keys.get(key) as number) : 0);
+  if (geographic) {
+    const unit = num(GeoKey.GeogAngularUnits);
+    return unit === 0 || unit === 9102 ? { kind: 'geographic' } : null;
+  }
+  const pcs = num(GeoKey.ProjectedCSType);
+  if ([3857, 3785, 900913, 102100, 102113].includes(pcs)) {
+    return { kind: 'webMercator' };
+  }
+  const zones: [number, number, number, boolean][] = [
+    [32601, 32660, 32600, false], // WGS 84 / UTM zone 1N–60N
+    [32701, 32760, 32700, true], //  WGS 84 / UTM zone 1S–60S
+    [26901, 26923, 26900, false], // NAD83 / UTM zone 1N–23N
+    [25828, 25838, 25800, false], // ETRS89 / UTM zone 28N–38N
+    [28348, 28358, 28300, true], //  GDA94 / MGA zone 48–58
+    [7846, 7859, 7800, true], //     GDA2020 / MGA zone 46–59
+  ];
+  for (const [first, last, base, south] of zones) {
+    if (pcs >= first && pcs <= last) return { kind: 'utm', zone: pcs - base, south };
+  }
+  // A user-defined system: UTM on one of those datums.
+  const projection = num(GeoKey.Projection);
+  if (pcs === 32767 && [4326, 4269, 4258, 4283, 7844].includes(num(GeoKey.GeographicType))) {
+    if (projection >= 16001 && projection <= 16060) return { kind: 'utm', zone: projection - 16000, south: false };
+    if (projection >= 16101 && projection <= 16160) return { kind: 'utm', zone: projection - 16100, south: true };
+  }
+  return null;
+}
+
+/** The affine transform from image to map coordinates, and the coordinate system, of a GeoTIFF page. */
+async function readGeo(image: GeoTIFFImage): Promise<GeoInfo | null> {
+  const transformation = toArray(await tagValue(image, Tag.ModelTransformation));
+  const tiepoint = toArray(await tagValue(image, Tag.ModelTiepoint));
+  const scale = toArray(await tagValue(image, Tag.ModelPixelScale));
+  let t: GeoInfo['transform'];
+  if (transformation.length >= 16) {
+    t = [transformation[3], transformation[0], transformation[1], transformation[7], transformation[4], transformation[5]];
+  } else if (tiepoint.length >= 6 && scale.length >= 2) {
+    // Raster point (I, J) is at map point (X, Y); several tiepoints without a scale (control points) are not used.
+    const [i, j, , x, y] = tiepoint;
+    t = [x - i * scale[0], scale[0], 0, y + j * scale[1], 0, -scale[1]];
+  } else {
+    return null;
+  }
+  if (!t.every(Number.isFinite) || t[1] * t[5] - t[2] * t[4] === 0) {
+    return null;
+  }
+  let keys = new Map<number, number | string>();
+  try {
+    keys = await readGeoKeys(image);
+  } catch {
+    // A malformed key directory: the transform is still useful.
+  }
+  if (keys.get(GeoKey.RasterType) === 2) {
+    // PixelIsPoint: map coordinates refer to pixel centres. Shift them to the
+    // corner of the first pixel, as GDAL does.
+    t[0] -= 0.5 * (t[1] + t[2]);
+    t[3] -= 0.5 * (t[4] + t[5]);
+  }
+  const code = (key: number) => {
+    const value = keys.get(key);
+    return typeof value === 'number' && value > 0 && value < 32767 ? value : 0;
+  };
+  const model = keys.get(GeoKey.ModelType);
+  const geographic = model === 2 || (model === undefined && !keys.has(GeoKey.ProjectedCSType) && code(GeoKey.GeographicType) > 0);
+  const epsg = geographic ? code(GeoKey.GeographicType) : code(GeoKey.ProjectedCSType) || (model === undefined ? code(GeoKey.GeographicType) : 0);
+  const text = (key: number) => (typeof keys.get(key) === 'string' ? (keys.get(key) as string) : '');
+  const unitKey = keys.get(geographic ? GeoKey.GeogAngularUnits : GeoKey.ProjLinearUnits);
+  const latLon = latLonConversion(keys, geographic);
+  return {
+    transform: t,
+    crs: epsg ? `EPSG:${epsg}` : '',
+    crsName: (geographic ? text(GeoKey.GeogCitation) || text(GeoKey.Citation) : text(GeoKey.PCSCitation) || text(GeoKey.Citation)).slice(0, 200),
+    units:
+      typeof unitKey === 'number'
+        ? (UNITS[unitKey] ?? '')
+        : geographic
+          ? 'degree'
+          : latLon // UTM and Web Mercator are in metres
+            ? 'metre'
+            : '',
+    latLon,
   };
 }
 
@@ -1102,7 +1235,7 @@ async function tileReduction(image: GeoTIFFImage, step: number): Promise<number>
 // ---------------------------------------------------------------------------
 
 /**
- * Reads `window` of `image` resampled to outWidth × outHeight.
+ * Reads `samples` of `window` of `image` resampled to outWidth × outHeight.
  *
  * Tiles (or strips) are decoded in bounded batches, so memory use stays small
  * for huge images, and values are taken straight from the decoded tiles.
@@ -1117,6 +1250,7 @@ export async function readRegion(
   outWidth: number,
   outHeight: number,
   options: RegionOptions = {},
+  samples: number[] = page.samples,
 ): Promise<RegionResult> {
   const [x0, y0, x1, y1] = window;
   const ww = x1 - x0;
@@ -1124,7 +1258,6 @@ export async function readRegion(
   const ow = outWidth;
   const oh = outHeight;
   const n = ow * oh;
-  const samples = page.samples;
   const exact = ow === ww && oh === wh;
   const average = !exact && page.info.averaged && ww * wh <= AVERAGE_LIMIT;
   const noData = page.noDataSample;
@@ -1297,73 +1430,154 @@ export async function readPixel(page: Page, x: number, y: number): Promise<numbe
 // Colour conversion
 // ---------------------------------------------------------------------------
 
-/** Statistics of the display samples, used for contrast stretching. */
-export type { Stats };
+/** How a page is shown with a choice of bands and colour map: what to read, and how to colour it. */
+export interface View {
+  model: ColorKind;
+  /** The bands asked for, if the page can show them ([] for its own colours). */
+  bands: number[];
+  /** Samples read from the tiles: the colour samples, then alpha if any. */
+  samples: number[];
+  /** How many of `samples` make the colour. */
+  colors: number;
+  whiteIsZero: boolean;
+  /** Size and format of the colour samples. */
+  bits: number;
+  format: number;
+  /** Brings alpha samples to 0..255. */
+  alphaScale: number;
+  alphaAssociated: boolean;
+  colorMap?: ArrayLike<number>;
+  /** Colour map of a grey view; null for plain grey. */
+  lut: Uint8Array | null;
+  noData: number | null;
+  /** The colour samples are stretched together: an RGB picture keeps its colour balance. */
+  joint: boolean;
+}
 
-export function computeStats(page: Page, data: Sample[]): Stats {
-  const bands = page.kind === 'rgb' ? data.slice(0, 3) : data.slice(0, 1);
-  const length = bands[0]?.length ?? 0;
-  const maxSamples = 1 << 20;
-  const step = Math.max(1, Math.floor((length * bands.length) / maxSamples));
-  const values: number[] = [];
-  const noData = page.noDataValue;
-  for (const band of bands) {
-    for (let i = 0; i < length; i += step) {
-      const v = band[i];
-      if (v === v && v !== noData && Number.isFinite(v)) values.push(v);
-    }
+export function viewOf(page: Page, bands: readonly number[], colormap: ColormapName = 'grey'): View {
+  const valid = validBands(page.info, bands);
+  const model = viewModel(page.info, valid);
+  const colours = colorSamples(page.info, valid);
+  const alpha = page.info.alphaSample;
+  const alphaBits = alpha === null ? page.bits : (page.info.bitsPerSample[alpha] ?? page.bits);
+  return {
+    model,
+    bands: valid,
+    samples: alpha === null ? colours : [...colours, alpha],
+    colors: colours.length,
+    whiteIsZero: page.whiteIsZero && model === 'gray',
+    bits: page.info.bitsPerSample[colours[0]] ?? page.bits,
+    format: page.format,
+    alphaScale: page.format === 3 ? 255 : 255 / (2 ** alphaBits - 1),
+    alphaAssociated: page.alphaAssociated,
+    colorMap: page.colorMap,
+    lut: model === 'gray' && colormap !== 'grey' ? colormapLut(colormap) : null,
+    noData: page.noDataValue,
+    joint: valid.length === 0 && model === 'rgb',
+  };
+}
+
+/** Values kept per sample for its statistics and histogram (an overview has fewer). */
+const MAX_STATS_VALUES = 1 << 20;
+
+function statsOf(sorted: Float32Array): SampleStats {
+  if (sorted.length === 0) {
+    return { sorted, min: 0, max: 1, p02: 0, p98: 1 };
   }
-  if (values.length === 0) {
-    return { min: 0, max: 1, p02: 0, p98: 1 };
-  }
-  const sorted = Float64Array.from(values).sort();
   const at = (q: number) => sorted[Math.min(sorted.length - 1, Math.floor(q * (sorted.length - 1)))];
-  return { min: sorted[0], max: sorted[sorted.length - 1], p02: at(0.02), p98: at(0.98) };
-}
-
-function toneRange(page: Page, tone: ToneMode, stats_: Stats | undefined): [number, number] {
-  const { bits, format } = page;
-  if (!page.info.toneAdjustable) {
-    // Unsigned integers of 8 bits or less (1, 2, 4, 8 ...).
-    return [0, bits >= 8 ? 255 : (1 << bits) - 1];
-  }
-  const stats = stats_ ?? { min: 0, max: 1, p02: 0, p98: 1 };
-  if (tone === 'full' && format !== 3) {
-    return format === 2 ? [-(2 ** (bits - 1)), 2 ** (bits - 1) - 1] : [0, 2 ** bits - 1];
-  }
-  if (tone === 'percentile') {
-    return [stats.p02, stats.p98];
-  }
-  return [stats.min, stats.max];
-}
-
-/** Scale factor bringing an 8-bit-or-wider sample into 0..255 (for CMYK/YCbCr/Lab/alpha). */
-function byteScale(page: Page): number {
-  if (page.format === 3) return 255;
-  if (page.bits === 8) return 1;
-  return 255 / (2 ** page.bits - 1);
+  return { sorted, min: sorted[0], max: sorted[sorted.length - 1], p02: at(0.02), p98: at(0.98) };
 }
 
 /**
- * Converts decoded samples to RGBA. `out` may be larger than `n` pixels; the
- * rest stays transparent. `stats` overrides the page statistics (partial data).
+ * Keeps the statistics of `samples`, whose values over an overview of the
+ * page are `data` (in the same order). NaN, infinities and NoData do not count.
+ */
+export function addStats(page: Page, samples: readonly number[], data: Sample[]): void {
+  const noData = page.noDataValue;
+  samples.forEach((sample, s) => {
+    const band = data[s];
+    if (!band || page.sampleStats.has(sample)) return;
+    const step = Math.max(1, Math.ceil(band.length / MAX_STATS_VALUES));
+    const values = new Float32Array(Math.ceil(band.length / step));
+    let count = 0;
+    for (let i = 0; i < band.length; i += step) {
+      const v = band[i];
+      if (v === v && v !== noData && Number.isFinite(v)) values[count++] = v;
+    }
+    page.sampleStats.set(sample, statsOf(values.slice(0, count).sort()));
+  });
+}
+
+/**
+ * Statistics of the colour samples of a view, once known: one per sample, or
+ * one for samples stretched together.
+ */
+export function viewStats(page: Page, view: View): SampleStats[] | undefined {
+  const stats = view.samples.slice(0, view.colors).map((s) => page.sampleStats.get(s));
+  if (stats.some((s) => !s)) {
+    return undefined;
+  }
+  if (!view.joint) {
+    return stats as SampleStats[];
+  }
+  if (!page.jointStats) {
+    const pooled = new Float32Array(stats.reduce((n, s) => n + s!.sorted.length, 0));
+    let offset = 0;
+    for (const s of stats) {
+      pooled.set(s!.sorted, offset);
+      offset += s!.sorted.length;
+    }
+    page.jointStats = statsOf(pooled.sort());
+  }
+  return [page.jointStats];
+}
+
+/** Counts of the values of each sample in `bins` equal bins from `lo` to `hi`. */
+export function histograms(stats: readonly SampleStats[], lo: number, hi: number, bins: number): number[][] {
+  const scale = hi > lo ? bins / (hi - lo) : 0;
+  return stats.map(({ sorted }) => {
+    const counts = new Array<number>(bins).fill(0);
+    for (let i = 0; i < sorted.length; i++) {
+      const v = sorted[i];
+      if (v >= lo && v <= hi) counts[Math.min(bins - 1, Math.floor((v - lo) * scale))]++;
+    }
+    return counts;
+  });
+}
+
+/** Scale factor bringing an 8-bit-or-wider sample into 0..255 (for CMYK/YCbCr/Lab). */
+function byteScale(view: View): number {
+  if (view.format === 3) return 255;
+  if (view.bits === 8) return 1;
+  return 255 / (2 ** view.bits - 1);
+}
+
+/** Black point and scale of one colour channel. */
+function channelScale(range: [number, number]): [number, number, number] {
+  const [lo, hi] = range;
+  return hi > lo ? [lo, 255 / (hi - lo), 0] : [lo, 0, 128];
+}
+
+/**
+ * Converts decoded samples (`view.samples`, in order) to RGBA. `ranges` are the
+ * values shown as black and white, per colour channel (see viewRanges). `out`
+ * may be larger than `n` pixels; the rest stays transparent.
  */
 export function toRGBA(
-  page: Page,
+  view: View,
   data: Sample[],
   n: number,
-  tone: ToneMode,
+  ranges: readonly [number, number][],
   out = new Uint8ClampedArray(n * 4),
-  stats = page.stats,
 ): Uint8ClampedArray {
-  const noData = page.noDataValue;
-  const [lo, hi] = toneRange(page, tone, stats);
-  const k = hi > lo ? 255 / (hi - lo) : 0;
-  const mid = hi > lo ? 0 : 128;
-  const colorCount = page.kind === 'gray' || page.kind === 'palette' ? 1 : page.kind === 'cmyk' ? 4 : 3;
-  const alpha = data.length > colorCount ? data[colorCount] : null;
-  const alphaScale = page.format === 3 ? 255 : page.bits === 8 ? 1 : page.bits === 16 ? 1 / 257 : 255 / (2 ** page.bits - 1);
-  const bs = byteScale(page);
+  const noData = view.noData;
+  const [lo0, k0, m0] = channelScale(ranges[0]);
+  const [lo1, k1, m1] = channelScale(ranges[1] ?? ranges[0]);
+  const [lo2, k2, m2] = channelScale(ranges[2] ?? ranges[0]);
+  const alpha = data.length > view.colors ? data[view.colors] : null;
+  const alphaScale = view.alphaScale;
+  const bs = byteScale(view);
+  const lut = view.lut;
   const [c0, c1, c2, c3] = data;
 
   for (let i = 0, o = 0; i < n; i++, o += 4) {
@@ -1374,26 +1588,33 @@ export function toRGBA(
     let r: number;
     let g: number;
     let b: number;
-    switch (page.kind) {
+    switch (view.model) {
       case 'gray': {
         if (v0 === noData) continue;
-        let v = (v0 - lo) * k + mid;
-        if (page.whiteIsZero) v = 255 - v;
-        r = g = b = v;
+        let v = (v0 - lo0) * k0 + m0;
+        if (view.whiteIsZero) v = 255 - v;
+        if (lut) {
+          const j = v > 0 ? (v < 255 ? Math.round(v) * 3 : 765) : 0;
+          r = lut[j];
+          g = lut[j + 1];
+          b = lut[j + 2];
+        } else {
+          r = g = b = v;
+        }
         break;
       }
       case 'rgb': {
         const v1 = c1[i];
         const v2 = c2[i];
         if (noData !== null && v0 === noData && v1 === noData && v2 === noData) continue;
-        r = (v0 - lo) * k + mid;
-        g = (v1 - lo) * k + mid;
-        b = (v2 - lo) * k + mid;
+        r = (v0 - lo0) * k0 + m0;
+        g = (v1 - lo1) * k1 + m1;
+        b = (v2 - lo2) * k2 + m2;
         break;
       }
       case 'palette': {
         if (v0 === noData) continue;
-        const map = page.colorMap!;
+        const map = view.colorMap!;
         const size = map.length / 3;
         const idx = Math.max(0, Math.min(size - 1, v0 | 0));
         r = map[idx] / 257;
@@ -1418,14 +1639,14 @@ export function toRGBA(
         break;
       }
       case 'lab': {
-        [r, g, b] = labToRgb(page, v0, c1[i], c2[i]);
+        [r, g, b] = labToRgb(view, v0, c1[i], c2[i]);
         break;
       }
     }
     let a = 255;
     if (alpha) {
       a = alpha[i] * alphaScale;
-      if (page.alphaAssociated && a > 0 && a < 255) {
+      if (view.alphaAssociated && a > 0 && a < 255) {
         const f = 255 / a;
         r *= f;
         g *= f;
@@ -1440,12 +1661,12 @@ export function toRGBA(
   return out;
 }
 
-function labToRgb(page: Page, l: number, a: number, b: number): [number, number, number] {
-  if (page.format !== 3) {
+function labToRgb(view: View, l: number, a: number, b: number): [number, number, number] {
+  if (view.format !== 3) {
     // 8-bit CIELab stores a* and b* as signed bytes; 16-bit as signed shorts.
-    const half = 2 ** (page.bits - 1);
-    const scale = page.bits === 8 ? 1 : 1 / 256;
-    l = (l / (2 ** page.bits - 1)) * 100;
+    const half = 2 ** (view.bits - 1);
+    const scale = view.bits === 8 ? 1 : 1 / 256;
+    l = (l / (2 ** view.bits - 1)) * 100;
     a = (a >= half ? a - 2 * half : a) * scale;
     b = (b >= half ? b - 2 * half : b) * scale;
   }

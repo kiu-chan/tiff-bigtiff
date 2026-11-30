@@ -1,14 +1,18 @@
-import type { ByteRange, MainToWorker, TileSpec, ToneMode, WorkerToMain } from '../shared/protocol';
+import { isAdjustable, viewRanges } from '../shared/display';
+import type { ByteRange, DisplaySpec, MainToWorker, TileSpec, ViewStats, WorkerToMain } from '../shared/protocol';
 import { MessageSource } from './messageSource';
 import {
+  addStats,
   CancelledError,
   chooseLevel,
   clearTileCache,
-  computeStats,
+  histograms,
   openTiff,
   readPixel,
   readRegion,
   toRGBA,
+  viewOf,
+  viewStats,
   type OpenedTiff,
   type RegionResult,
 } from './tiff';
@@ -49,7 +53,7 @@ type TilesMessage = Extract<MainToWorker, { type: 'tiles' }>;
 interface Job {
   generation: number;
   page: number;
-  tone: ToneMode;
+  display: DisplaySpec;
   spec: TileSpec;
   cancelled: boolean;
   /** Set while the tile is not wanted; the job waits before its next batch. */
@@ -77,8 +81,8 @@ const rawCache = new Map<string, RegionResult>();
 let rawCacheBytes = 0;
 const RAW_CACHE_BYTES = 128 * 1024 * 1024;
 
-function rawKey(page: number, spec: TileSpec): string {
-  return `${page}|${spec.window.join(',')}|${spec.outWidth}x${spec.outHeight}`;
+function rawKey(page: number, samples: number[], spec: TileSpec): string {
+  return `${page}|${samples.join(',')}|${spec.window.join(',')}|${spec.outWidth}x${spec.outHeight}`;
 }
 
 function rawGet(key: string): RegionResult | undefined {
@@ -163,7 +167,7 @@ function pump(): void {
     const job: Job = {
       generation: wanted.generation,
       page: wanted.page,
-      tone: wanted.tone,
+      display: wanted.display,
       spec,
       cancelled: false,
       paused: false,
@@ -190,18 +194,23 @@ function pump(): void {
 /** Longest side of the overview used for contrast statistics, and the most tiles it may read. */
 const STATS_SIZE = 512;
 const STATS_MAX_TILES = 4096;
-const statsReady = new Map<number, Promise<void>>();
+const statsReady = new Map<string, Promise<void>>();
+/** Bins of the histograms sent to the viewer. */
+const HISTOGRAM_BINS = 256;
 
 /**
  * Contrast stretching needs statistics of the whole page, not of each tile,
- * so that tiles match. They come from an overview that reads few tiles.
+ * so that tiles match. They come from an overview that reads few tiles, read
+ * with the samples whose statistics are not known yet.
  */
-function ensureStats(tiff: OpenedTiff, index: number): Promise<void> {
+function ensureStats(tiff: OpenedTiff, index: number, samples: number[]): Promise<void> {
   const page = tiff.pages[index];
-  if (!page.info.toneAdjustable || page.stats) {
+  const missing = samples.filter((s) => !page.sampleStats.has(s));
+  if (missing.length === 0) {
     return Promise.resolve();
   }
-  let ready = statsReady.get(index);
+  const key = `${index}|${missing.join(',')}`;
+  let ready = statsReady.get(key);
   if (!ready) {
     ready = (async () => {
       const { width, height } = page.info;
@@ -213,15 +222,18 @@ function ensureStats(tiff: OpenedTiff, index: number): Promise<void> {
         const across = Math.min(w, Math.ceil(image.getWidth() / image.getTileWidth()));
         const down = Math.min(h, Math.ceil(image.getHeight() / image.getTileHeight()));
         if (across * down <= STATS_MAX_TILES || size <= 32) {
-          const region = await readRegion(page, image, window, w, h);
-          page.stats = computeStats(page, region.data);
+          const region = await readRegion(page, image, window, w, h, {}, missing);
+          addStats(page, missing, region.data);
           return;
         }
         size /= 2;
       }
     })();
-    ready.catch(() => statsReady.delete(index));
-    statsReady.set(index, ready);
+    ready.then(
+      () => statsReady.delete(key),
+      () => statsReady.delete(key),
+    );
+    statsReady.set(key, ready);
   }
   return ready;
 }
@@ -236,20 +248,27 @@ async function renderTile(job: Job): Promise<void> {
   if (page.info.unsupported) {
     throw new Error(page.info.unsupported);
   }
-  await ensureStats(tiff, job.page);
+  const { display } = job;
+  const view = viewOf(page, display.bands, display.colormap);
+  const colours = view.samples.slice(0, view.colors);
+  const adjustable = isAdjustable(page.info, view.bands);
+  if (adjustable) {
+    await ensureStats(tiff, job.page, colours);
+  }
+  const ranges = viewRanges(page.info, view.bands, display.tone, display.range, (adjustable && viewStats(page, view)) || []);
   const { outWidth, outHeight } = spec;
   const send = (data: RegionResult['data'], rows: number, final: boolean) => {
     if (job.cancelled) {
       throw new CancelledError();
     }
-    const rgba = toRGBA(page, data, rows * outWidth, job.tone, new Uint8ClampedArray(outWidth * outHeight * 4));
+    const rgba = toRGBA(view, data, rows * outWidth, ranges, new Uint8ClampedArray(outWidth * outHeight * 4));
     post(
       { type: 'tile', generation, id: spec.id, width: outWidth, height: outHeight, rgba: rgba.buffer as ArrayBuffer, final },
       [rgba.buffer as ArrayBuffer],
     );
   };
 
-  const key = rawKey(job.page, spec);
+  const key = rawKey(job.page, view.samples, spec);
   let region = rawGet(key);
   if (!region) {
     const { image, window } = chooseLevel(page, spec.window, outWidth);
@@ -277,7 +296,7 @@ async function renderTile(job: Job): Promise<void> {
         lastSnapshot = now;
         send(snapshot(), rows, false);
       },
-    });
+    }, view.samples);
     rawPut(key, region);
   }
   send(region.data, outHeight, true);
@@ -301,6 +320,10 @@ let pixelNext: Extract<MainToWorker, { type: 'pixel' }> | undefined;
 
 async function handlePixel(message: Extract<MainToWorker, { type: 'pixel' }>): Promise<void> {
   if (pixelBusy) {
+    if (pixelNext) {
+      // Overtaken (the pointer moved on): answered with nothing, so that no one waits for it.
+      post({ type: 'pixel', reqId: pixelNext.reqId, x: pixelNext.x, y: pixelNext.y, values: null });
+    }
     pixelNext = message;
     return;
   }
@@ -320,6 +343,40 @@ async function handlePixel(message: Extract<MainToWorker, { type: 'pixel' }>): P
       void handlePixel(next);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Statistics and histogram of a view
+// ---------------------------------------------------------------------------
+
+async function handleStats(message: Extract<MainToWorker, { type: 'stats' }>): Promise<void> {
+  let stats: ViewStats | null = null;
+  try {
+    const tiff = await opened!;
+    const page = tiff.pages[message.page];
+    if (page && !page.info.unsupported) {
+      const view = viewOf(page, message.bands);
+      if (isAdjustable(page.info, view.bands)) {
+        const colours = view.samples.slice(0, view.colors);
+        await ensureStats(tiff, message.page, colours);
+        const channels = colours.map((s) => page.sampleStats.get(s)!);
+        const lo = Math.min(...channels.map((c) => c.min));
+        const hi = Math.max(...channels.map((c) => c.max));
+        const joint = view.joint ? viewStats(page, view)![0] : null;
+        const plain = ({ min, max, p02, p98 }: { min: number; max: number; p02: number; p98: number }) => ({ min, max, p02, p98 });
+        stats = {
+          channels: channels.map(plain),
+          joint: joint && plain(joint),
+          lo,
+          hi,
+          bins: histograms(channels, lo, hi, HISTOGRAM_BINS),
+        };
+      }
+    }
+  } catch {
+    // No statistics: the viewer shows no histogram.
+  }
+  post({ type: 'stats', reqId: message.reqId, page: message.page, bands: message.bands, stats });
 }
 
 // ---------------------------------------------------------------------------
@@ -349,6 +406,9 @@ scope.onmessage = (event) => {
       break;
     case 'pixel':
       void handlePixel(message);
+      break;
+    case 'stats':
+      void handleStats(message);
       break;
     case 'trim':
       trim();

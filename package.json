@@ -31,11 +31,17 @@
     "bigtiff",
     "geotiff",
     "cog",
+    "ome-tiff",
+    "svs",
+    "jpeg2000",
+    "microscopy",
+    "gis",
     "image",
     "viewer",
     "preview"
   ],
   "main": "./dist/extension.js",
+  "browser": "./dist/web/extension.js",
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": true
@@ -72,13 +78,146 @@
         ],
         "priority": "default"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "tiffBigtiff.copyPixelValue",
+        "title": "Copy Pixel Value",
+        "category": "TIFF"
+      },
+      {
+        "command": "tiffBigtiff.copyPixelPosition",
+        "title": "Copy Pixel Coordinates",
+        "category": "TIFF"
+      },
+      {
+        "command": "tiffBigtiff.copyMapCoordinates",
+        "title": "Copy Map Coordinates",
+        "category": "TIFF"
+      },
+      {
+        "command": "tiffBigtiff.copyLatLon",
+        "title": "Copy Latitude and Longitude",
+        "category": "TIFF"
+      },
+      {
+        "command": "tiffBigtiff.exportView",
+        "title": "Export View as PNG…",
+        "category": "TIFF"
+      }
+    ],
+    "menus": {
+      "webview/context": [
+        {
+          "command": "tiffBigtiff.copyPixelValue",
+          "when": "webviewId == 'tiffBigtiff.viewer' && webviewSection == 'image'",
+          "group": "1_copy@1"
+        },
+        {
+          "command": "tiffBigtiff.copyPixelPosition",
+          "when": "webviewId == 'tiffBigtiff.viewer' && webviewSection == 'image'",
+          "group": "1_copy@2"
+        },
+        {
+          "command": "tiffBigtiff.copyMapCoordinates",
+          "when": "webviewId == 'tiffBigtiff.viewer' && webviewSection == 'image' && tiffGeo",
+          "group": "1_copy@3"
+        },
+        {
+          "command": "tiffBigtiff.copyLatLon",
+          "when": "webviewId == 'tiffBigtiff.viewer' && webviewSection == 'image' && tiffLatLon",
+          "group": "1_copy@4"
+        },
+        {
+          "command": "tiffBigtiff.exportView",
+          "when": "webviewId == 'tiffBigtiff.viewer'",
+          "group": "2_export@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "tiffBigtiff.copyPixelValue",
+          "when": "false"
+        },
+        {
+          "command": "tiffBigtiff.copyPixelPosition",
+          "when": "false"
+        },
+        {
+          "command": "tiffBigtiff.copyMapCoordinates",
+          "when": "false"
+        },
+        {
+          "command": "tiffBigtiff.copyLatLon",
+          "when": "false"
+        },
+        {
+          "command": "tiffBigtiff.exportView",
+          "when": "activeCustomEditorId == 'tiffBigtiff.viewer'"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "TIFF/BigTIFF",
+      "properties": {
+        "tiffBigtiff.defaultContrast": {
+          "type": "string",
+          "enum": [
+            "minmax",
+            "percentile",
+            "full"
+          ],
+          "enumDescriptions": [
+            "From the lowest to the highest value.",
+            "From the 2nd to the 98th percentile of the values, which leaves out outliers.",
+            "The whole range of the data type (integers only)."
+          ],
+          "default": "minmax",
+          "markdownDescription": "Contrast stretch of images with more than 8 bits per sample, signed integers or floating point (elevation, temperature, microscopy intensities…), until another is chosen in the viewer. Pictures with 8 bits per sample or fewer are shown as they are."
+        },
+        "tiffBigtiff.defaultColormap": {
+          "type": "string",
+          "enum": [
+            "grey",
+            "inverted",
+            "viridis",
+            "magma",
+            "inferno",
+            "plasma",
+            "turbo",
+            "red",
+            "green",
+            "blue",
+            "cyan",
+            "magenta",
+            "yellow"
+          ],
+          "enumDescriptions": [
+            "Black to white.",
+            "White to black.",
+            "Perceptually uniform: dark blue, green, yellow.",
+            "Perceptually uniform: black, purple, pale yellow.",
+            "Perceptually uniform: black, red, yellow.",
+            "Perceptually uniform: blue, purple, yellow.",
+            "Rainbow-like, with more contrast than jet.",
+            "Black to red.",
+            "Black to green.",
+            "Black to blue.",
+            "Black to cyan.",
+            "Black to magenta.",
+            "Black to yellow."
+          ],
+          "default": "grey",
+          "markdownDescription": "Colour map of single-band images with more than 8 bits per sample, signed integers or floating point, until another is chosen in the viewer."
+        }
+      }
+    }
   },
   "scripts": {
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc -p . --noEmit && tsc -p src/webview --noEmit",
-    "test": "npm run build && node test/decode.test.mjs",
+    "test": "npm run build && node test/decode.test.mjs && node test/extension.test.mjs",
     "vscode:prepublish": "npm run typecheck && node esbuild.mjs --production",
     "package": "vsce package",
     "publish:vsce": "vsce publish",
