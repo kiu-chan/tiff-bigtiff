@@ -30,6 +30,7 @@
 - LZW images whose code table fills up, as with runs of equal values, are decoded; they failed with "Invalid array length". LZW is now decoded by the extension itself, about a hundred times faster.
 - Faster decoding: Deflate is inflated by the browser's own zlib, and predictors (in particular the floating point predictor, which GDAL uses for float rasters) are undone several times faster.
 - Large pages without small enough pyramid levels are read once, into an overview of 2048 pixels, which the contrast statistics and every zoomed-out view come from; they were read up to three times. Loading progress is shown meanwhile, and 8-bit images appear while it is read. A 10000 × 10000 float32 DEM without overviews is shown whole in 2.5 s instead of 18 s.
+- The statistics of a page are computed when a contrast stretch or the histogram needs them: 8-bit pictures without pyramid levels no longer wait for them.
 - The pixel readout names the pixel drawn under the pointer; it could name its neighbour in a window of odd size, or after zooming about a point.
 - The view is drawn again, sharp, when the window moves to a screen of another pixel density.
 

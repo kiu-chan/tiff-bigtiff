@@ -230,7 +230,8 @@ function ensureStats(tiff: OpenedTiff, index: number, samples: number[]): Promis
     return Promise.resolve();
   }
   if (overviewSize(page)) {
-    return ensureOverview(tiff, index, missing); // which brings the statistics
+    // From the overview (read first if need be), when a stretch or the histogram needs them.
+    return ensureOverview(tiff, index, missing).then((planes) => addStats(page, missing, missing.map((s) => planes.get(s)!)));
   }
   const key = `${index}|${missing.join(',')}`;
   let ready = statsReady.get(key);
@@ -269,7 +270,8 @@ interface OverviewListener {
 }
 
 interface OverviewRead {
-  promise: Promise<void>;
+  /** The samples read. */
+  promise: Promise<Overview['data']>;
   listeners: Set<OverviewListener>;
 }
 
@@ -277,21 +279,24 @@ interface OverviewRead {
 const overviewReads = new Map<string, OverviewRead>();
 
 /**
- * Reads the overview of `samples` of a page that needs one (see overviewSize),
- * those neither read nor being read, and keeps it and their statistics.
+ * The overview of `samples` of a page that needs one (see overviewSize): those
+ * neither read nor being read are read, and kept.
  */
-function ensureOverview(tiff: OpenedTiff, index: number, samples: number[], listener?: OverviewListener): Promise<void> {
+function ensureOverview(tiff: OpenedTiff, index: number, samples: number[], listener?: OverviewListener): Promise<Overview['data']> {
   const page = tiff.pages[index];
   const size = overviewSize(page)!;
+  const planes: Overview['data'] = new Map();
   const reads = new Set<OverviewRead>();
   const toRead: number[] = [];
   for (const sample of samples) {
     const pending = overviewReads.get(`${index}|${sample}`);
+    const kept = page.overview?.data.get(sample);
     if (pending) reads.add(pending);
-    else if (!page.overview?.data.has(sample)) toRead.push(sample);
+    else if (kept) planes.set(sample, kept);
+    else toRead.push(sample);
   }
   if (toRead.length) {
-    const read: OverviewRead = { listeners: new Set(), promise: Promise.resolve() };
+    const read: OverviewRead = { listeners: new Set(), promise: Promise.resolve(new Map()) };
     let lastPartial = Date.now() - SNAPSHOT_INTERVAL_MS + FIRST_SNAPSHOT_MS;
     read.promise = (async () => {
       const { image, window } = chooseLevel(page, [0, 0, page.info.width, page.info.height], size.width);
@@ -315,7 +320,7 @@ function ensureOverview(tiff: OpenedTiff, index: number, samples: number[], list
         toRead,
       );
       keepOverview(page, toRead, region.data, size.width, size.height);
-      addStats(page, toRead, region.data);
+      return new Map(toRead.map((sample, s) => [sample, region.data[s]]));
     })();
     const forget = () => {
       for (const sample of toRead) {
@@ -326,7 +331,12 @@ function ensureOverview(tiff: OpenedTiff, index: number, samples: number[], list
     for (const sample of toRead) overviewReads.set(`${index}|${sample}`, read);
     reads.add(read);
   }
-  const all = Promise.all([...reads].map((r) => r.promise)).then(() => undefined);
+  const all = Promise.all([...reads].map((r) => r.promise)).then((results) => {
+    for (const read of results) {
+      for (const sample of samples) if (read.has(sample)) planes.set(sample, read.get(sample)!);
+    }
+    return planes;
+  });
   if (listener && reads.size) {
     reads.forEach((r) => r.listeners.add(listener));
     const done = () => reads.forEach((r) => r.listeners.delete(listener));
@@ -402,8 +412,8 @@ async function renderTile(job: Job): Promise<void> {
     if (job.cancelled) {
       throw new CancelledError();
     }
-    // The values shown as black and white, from the statistics once known.
-    const ranges = viewRanges(page.info, view.bands, display.tone, display.range, (adjustable && viewStats(page, view)) || []);
+    // The values shown as black and white, from the statistics once known (if a stretch needs them).
+    const ranges = viewRanges(page.info, view.bands, display.tone, display.range, (needsStats && viewStats(page, view)) || []);
     const rgba = toRGBA(view, data, rows * outWidth, ranges, new Uint8ClampedArray(outWidth * outHeight * 4));
     post(
       { type: 'tile', generation, id: spec.id, width: outWidth, height: outHeight, rgba: rgba.buffer as ArrayBuffer, final },
