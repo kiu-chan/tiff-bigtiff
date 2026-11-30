@@ -4,7 +4,7 @@ View **TIFF** and **BigTIFF** images directly in VS Code, including files far la
 
 Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file and it opens in the viewer.
 
-![A 4096 × 4096 shaded relief map of synthetic terrain, stored as JPEG tiles with overviews, fitted to the window](images/screenshot-relief.jpg)
+![A 4096 × 4096 shaded relief map of synthetic terrain, stored as JPEG tiles with overviews, fitted to the window; the status bar shows the map coordinates, the latitude and longitude, and the colour under the cursor](images/screenshot-relief.jpg)
 
 ## Features
 
@@ -28,7 +28,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 - Reloads automatically when the file changes on disk, and restores the page, display and view when VS Code reopens the editor.
 - Works in VS Code for the Web (vscode.dev, github.dev), where files are read whole.
 
-![A float32 elevation model with a 2%–98% contrast stretch: the sea is NoData and shows as transparent, the info panel lists the file's structure and GeoTIFF code, and the status bar shows the value under the cursor](images/screenshot-elevation.png)
+![A float32 elevation model in the viridis colour map with a 2%–98% stretch: the sea is NoData and shows as transparent, the histogram panel shows the heights and the range shown, and the status bar shows the map coordinates and the height under the cursor](images/screenshot-elevation.png)
 
 ## Controls
 
