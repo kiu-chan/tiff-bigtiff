@@ -384,6 +384,8 @@ for (const name of [
   'uint64.tif',
   'int64_be.tif',
   'int64_pred2.tif',
+  // LZW streams that fill the code table.
+  'lzw_runs.tif',
   'float16_le.tif',
   'float16_be.tif',
   'int8.tif',

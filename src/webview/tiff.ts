@@ -15,8 +15,10 @@ import {
   type PixelWindow,
 } from '../shared/protocol';
 import { decodeCcitt } from './ccitt';
+import { DeflateDecoder } from './deflate';
 import { JpegDecoder, usesNativeJpeg } from './jpeg';
 import { Jpeg2000Decoder } from './jpeg2000';
+import { LzwDecoder } from './lzw';
 import type { MessageSource } from './messageSource';
 
 type Sample = ArrayLike<number> & { [index: number]: number };
@@ -123,7 +125,8 @@ let decodersRegistered = false;
 
 /**
  * Adds CCITT fax (compression 2, 3, 4) and JPEG 2000, which geotiff.js does not
- * ship, and replaces its JPEG decoder with one that uses the browser's native decoder.
+ * ship, and replaces its JPEG and Deflate decoders with ones that use the
+ * browser's native decoders, and its LZW decoder.
  */
 export function registerDecoders(): void {
   if (decodersRegistered) {
@@ -202,6 +205,31 @@ export function registerDecoders(): void {
       false,
     );
   }
+
+  // Deflate: natively, as a rule (see deflate.ts).
+  addDecoder([8, 32946], async () => DeflateDecoder as never, undefined, false);
+
+  // LZW: geotiff.js' decoder fails on streams that fill the code table (see lzw.ts).
+  addDecoder(
+    5,
+    async () => LzwDecoder as never,
+    async (fd) => {
+      const value = async (id: number) => (fd.hasTag(id) ? fd.loadValue(id) : undefined);
+      const tiled = fd.hasTag(Tag.TileWidth);
+      const imageLength = Number(await value(Tag.ImageLength));
+      return {
+        tileWidth: Number(await value(tiled ? Tag.TileWidth : Tag.ImageWidth)),
+        // RowsPerStrip may be 2^32 - 1 ("all of them").
+        tileHeight: tiled
+          ? Number(await value(Tag.TileLength))
+          : Math.min(Number((await value(Tag.RowsPerStrip)) ?? imageLength), imageLength),
+        planarConfiguration: Number((await value(Tag.PlanarConfiguration)) ?? 1),
+        bitsPerSample: toArray(await value(Tag.BitsPerSample)),
+        predictor: Number((await value(Tag.Predictor)) ?? 1),
+      } as never;
+    },
+    false,
+  );
 
   addDecoder(
     7,
@@ -935,9 +963,11 @@ function lowerBound(values: Int32Array, target: number): number {
   return lo;
 }
 
+type NumericArray = Uint8Array | Uint16Array | Uint32Array | Int8Array | Int16Array | Int32Array | Float32Array | Float64Array;
+
 /** Random access to one sample of a decoded tile: value = array[pixel * stride + offset]. */
 interface Plane {
-  array: ArrayLike<number>;
+  array: NumericArray;
   stride: number;
   offset: number;
 }
@@ -957,7 +987,7 @@ interface SampleLayout {
   read: (view: DataView, offset: number) => number;
 }
 
-const TYPED_ARRAYS: Record<number, Record<number, new (buffer: ArrayBufferLike, offset: number, length: number) => Sample>> = {
+const TYPED_ARRAYS: Record<number, Record<number, new (buffer: ArrayBufferLike, offset: number, length: number) => NumericArray>> = {
   1: { 1: Uint8Array, 2: Uint16Array, 4: Uint32Array },
   2: { 1: Int8Array, 2: Int16Array, 4: Int32Array },
   3: { 4: Float32Array, 8: Float64Array },
@@ -1133,16 +1163,22 @@ function decoderFor(image: GeoTIFFImage): Promise<BaseDecoder> {
     decoder = (async () => {
       const compression = Number((await tagValue(image, Tag.Compression)) ?? 1);
       const parameters = await getDecoderParameters(compression, image.getFileDirectory());
-      const bytes = image.getBitsPerSample(0) / 8;
-      // geotiff.js undoes horizontal differencing in the platform's byte order and for
-      // at most 32 bits; big-endian data and 64-bit samples are done here instead.
-      if (parameters.predictor === 2 && (bytes === 2 || bytes === 4 || bytes === 8) && (!image.littleEndian || bytes === 8)) {
+      const bits = toArray(parameters.bitsPerSample);
+      const bytes = bits[0] / 8;
+      const { predictor } = parameters;
+      // Predictors are undone here rather than by geotiff.js, which handles neither
+      // big-endian data nor 64-bit samples, and whose floating point predictor is slow.
+      if (
+        (predictor === 2 || predictor === 3) &&
+        bits.every((b) => b === bits[0]) &&
+        (predictor === 2 ? [1, 2, 4, 8] : [2, 4, 8]).includes(bytes)
+      ) {
         const inner = (await getDecoder(compression, { ...parameters, predictor: 1 })) as BaseDecoder;
         const samples = parameters.planarConfiguration === 2 ? 1 : image.getSamplesPerPixel();
-        const swap = image.littleEndian !== PLATFORM_LITTLE_ENDIAN;
+        const swap = predictor === 2 && bytes > 1 && image.littleEndian !== PLATFORM_LITTLE_ENDIAN;
         return {
           decode: async (buffer: ArrayBufferLike) =>
-            undoDifferencing(await inner.decode(buffer), parameters.tileWidth * samples, samples, bytes, swap),
+            undoPredictor(await inner.decode(buffer), predictor, parameters.tileWidth * samples, samples, bytes, swap),
         } as unknown as BaseDecoder;
       }
       return (await getDecoder(compression, parameters)) as BaseDecoder;
@@ -1153,29 +1189,67 @@ function decoderFor(image: GeoTIFFImage): Promise<BaseDecoder> {
 }
 
 /**
- * Undoes horizontal differencing (predictor 2) of a decoded block whose rows hold
- * `rowValues` values, `samples` per pixel, and leaves it in the platform's byte order.
+ * Undoes a predictor on a decoded block, in place, and leaves its values in the
+ * platform's byte order. Rows hold `rowValues` values, `samples` per pixel (1 for
+ * separate planes) of `bytes` bytes; a partial last row is left as it is.
+ *
+ * Predictor 2 (horizontal differencing) differences each value from the one a
+ * pixel before; the values are in the file's byte order (`swap` if not the
+ * platform's). Predictor 3 (floating point) splits each row into planes of the
+ * values' bytes, most significant first, and differences those bytes.
  */
-function undoDifferencing(block: ArrayBufferLike, rowValues: number, samples: number, bytes: number, swap: boolean): ArrayBufferLike {
-  const values = Math.floor(block.byteLength / bytes);
+function undoPredictor(block: ArrayBufferLike, predictor: number, rowValues: number, samples: number, bytes: number, swap: boolean): ArrayBufferLike {
+  const rowBytes = rowValues * bytes;
+  const rows = Math.floor(block.byteLength / rowBytes);
+  const values = rows * rowValues;
+  const data = new Uint8Array(block, 0, rows * rowBytes);
+  if (predictor === 3) {
+    const row = new Uint8Array(rowBytes);
+    // Four-byte values are put together whole (the usual float32 case).
+    const words = bytes === 4 && PLATFORM_LITTLE_ENDIAN ? new Uint32Array(block, 0, values) : null;
+    for (let r = 0, base = 0; r < rows; r++, base += rowBytes) {
+      // The row's bytes, summed back (into `row`, from which the values are put together).
+      if (samples === 1) {
+        for (let i = 0, sum = 0; i < rowBytes; i++) {
+          sum = (sum + data[base + i]) & 0xff;
+          row[i] = sum;
+        }
+      } else {
+        for (let i = 0; i < samples; i++) row[i] = data[base + i];
+        for (let i = samples; i < rowBytes; i++) row[i] = row[i - samples] + data[base + i];
+      }
+      if (words) {
+        const w = rowValues;
+        for (let i = 0, o = r * rowValues; i < w; i++, o++) {
+          words[o] = (row[i] << 24) | (row[w + i] << 16) | (row[2 * w + i] << 8) | row[3 * w + i];
+        }
+      } else {
+        for (let i = 0; i < rowValues; i++) {
+          for (let b = 0; b < bytes; b++) {
+            data[base + i * bytes + (PLATFORM_LITTLE_ENDIAN ? bytes - 1 - b : b)] = row[b * rowValues + i];
+          }
+        }
+      }
+    }
+    return block;
+  }
   if (swap) {
-    const b = new Uint8Array(block, 0, values * bytes);
-    for (let i = 0; i < b.length; i += bytes) {
+    for (let i = 0; i < data.length; i += bytes) {
       for (let lo = i, hi = i + bytes - 1; lo < hi; lo++, hi--) {
-        const t = b[lo];
-        b[lo] = b[hi];
-        b[hi] = t;
+        const t = data[lo];
+        data[lo] = data[hi];
+        data[hi] = t;
       }
     }
   }
   if (bytes === 8) {
     const a = new BigUint64Array(block, 0, values);
-    for (let row = 0; row + rowValues <= values; row += rowValues) {
+    for (let row = 0; row < values; row += rowValues) {
       for (let i = row + samples; i < row + rowValues; i++) a[i] += a[i - samples];
     }
   } else {
-    const a = bytes === 2 ? new Uint16Array(block, 0, values) : new Uint32Array(block, 0, values);
-    for (let row = 0; row + rowValues <= values; row += rowValues) {
+    const a = bytes === 1 ? data : bytes === 2 ? new Uint16Array(block, 0, values) : new Uint32Array(block, 0, values);
+    for (let row = 0; row < values; row += rowValues) {
       for (let i = row + samples; i < row + rowValues; i++) a[i] += a[i - samples];
     }
   }
@@ -1369,6 +1443,8 @@ export async function readRegion(
   };
   const out: Sample[] = samples.map((_, s) => (average ? new Float32Array(n) : new (nearestType(s))(n)));
   const counts = average ? new Uint32Array(n) : null;
+  /** Per tile: the output column of each tile column (averaging), or the reverse (sampling). */
+  const columns = new Int32Array(Math.max(rtw, ow) + 1);
 
   const processTile = (tx: number, ty: number, buffers: ArrayBufferLike[]) => {
     const tileX = tx * tw;
@@ -1384,26 +1460,57 @@ export async function readRegion(
 
     if (average) {
       // Each (possibly reduced) tile pixel goes to the output pixel of its centre.
-      const first = planes[0];
       const rx0 = (cx0 - tileX) >> shift;
       const rx1 = (cx1 - tileX + reduction - 1) >> shift;
       const ry0 = (cy0 - tileY) >> shift;
       const ry1 = (cy1 - tileY + reduction - 1) >> shift;
+      const cols = rx1 - rx0;
+      // The output column of each tile column, worked out once per tile.
+      for (let k = 0; k < cols; k++) {
+        columns[k] = dstX![Math.min(cx1 - 1, Math.max(cx0, tileX + ((rx0 + k) << shift) + half)) - x0];
+      }
+      const cnt = counts!;
+      const { array: a0, stride: s0, offset: o0 } = planes[0];
+      const sum0 = out[0];
+      // Up to two more samples (RGB) in local variables; any others through the arrays.
+      const { array: a1, stride: s1, offset: o1 } = planes[1] ?? planes[0];
+      const { array: a2, stride: s2, offset: o2 } = planes[2] ?? planes[0];
+      const sum1 = out[1] ?? sum0;
+      const sum2 = out[2] ?? sum0;
+      const more = planes.length;
       for (let ry = ry0; ry < ry1; ry++) {
         const sy = Math.min(cy1 - 1, Math.max(cy0, tileY + (ry << shift) + half));
         const oyBase = dstY![sy - y0] * ow;
-        const rowBase = ry * rtw;
-        for (let rx = rx0; rx < rx1; rx++) {
-          const p = rowBase + rx;
-          const v = first.array[p * first.stride + first.offset];
-          if (v !== v || v === noData) continue;
-          const sx = Math.min(cx1 - 1, Math.max(cx0, tileX + (rx << shift) + half));
-          const o = oyBase + dstX![sx - x0];
-          counts![o]++;
-          out[0][o] += v;
-          for (let s = 1; s < planes.length; s++) {
-            const plane = planes[s];
-            out[s][o] += plane.array[p * plane.stride + plane.offset];
+        const p0 = ry * rtw + rx0;
+        if (more === 1) {
+          for (let k = 0, i = p0 * s0 + o0; k < cols; k++, i += s0) {
+            const v = a0[i];
+            if (v !== v || v === noData) continue;
+            const o = oyBase + columns[k];
+            cnt[o]++;
+            sum0[o] += v;
+          }
+        } else if (more === 3) {
+          for (let k = 0, p = p0; k < cols; k++, p++) {
+            const v = a0[p * s0 + o0];
+            if (v !== v || v === noData) continue;
+            const o = oyBase + columns[k];
+            cnt[o]++;
+            sum0[o] += v;
+            sum1[o] += a1[p * s1 + o1];
+            sum2[o] += a2[p * s2 + o2];
+          }
+        } else {
+          for (let k = 0, p = p0; k < cols; k++, p++) {
+            const v = a0[p * s0 + o0];
+            if (v !== v || v === noData) continue;
+            const o = oyBase + columns[k];
+            cnt[o]++;
+            sum0[o] += v;
+            for (let s = 1; s < more; s++) {
+              const plane = planes[s];
+              out[s][o] += plane.array[p * plane.stride + plane.offset];
+            }
           }
         }
       }
@@ -1412,14 +1519,27 @@ export async function readRegion(
       const ox1 = lowerBound(srcX!, cx1);
       const oy0 = lowerBound(srcY!, cy0);
       const oy1 = lowerBound(srcY!, cy1);
+      const cols = ox1 - ox0;
+      // The tile column of each output column; at full size they follow one another.
+      for (let k = 0; k < cols; k++) columns[k] = (srcX![ox0 + k] - tileX) >> shift;
+      const consecutive = cols > 0 && columns[cols - 1] - columns[0] === cols - 1;
       for (let s = 0; s < planes.length; s++) {
         const { array, stride, offset } = planes[s];
         const dst = out[s];
         for (let oy = oy0; oy < oy1; oy++) {
           const rowBase = ((srcY![oy] - tileY) >> shift) * rtw;
-          const dstBase = oy * ow;
-          for (let ox = ox0; ox < ox1; ox++) {
-            dst[dstBase + ox] = array[(rowBase + ((srcX![ox] - tileX) >> shift)) * stride + offset];
+          const dstBase = oy * ow + ox0;
+          if (consecutive && stride === 1) {
+            // A run of values, copied at once (a short one, at the end of a cut-off block, below).
+            const start = rowBase + columns[0] + offset;
+            const run = array.subarray(start, start + cols);
+            if (run.length === cols) {
+              (dst as NumericArray).set(run, dstBase);
+              continue;
+            }
+          }
+          for (let k = 0; k < cols; k++) {
+            dst[dstBase + k] = array[(rowBase + columns[k]) * stride + offset];
           }
         }
       }
@@ -1450,16 +1570,19 @@ export async function readRegion(
     if (options.isCancelled?.()) {
       throw new CancelledError();
     }
-    await Promise.all(
-      blocks.slice(i, i + batchSize).map(async ([tx, ty]) => {
-        const buffers =
-          planar === 1
-            ? [await readTile(image, tx, ty, 0, reduction, options.priority)]
-            : await Promise.all(samples.map((sample) => readTile(image, tx, ty, sample, reduction, options.priority)));
-        processTile(tx, ty, buffers);
-        options.onProgress?.(++done, total);
-      }),
+    // Decoded together, used in order: sums of float values (averages over tile
+    // edges) then do not depend on which decode finishes first.
+    const batch = blocks.slice(i, i + batchSize);
+    const decoded = batch.map(([tx, ty]) =>
+      planar === 1
+        ? readTile(image, tx, ty, 0, reduction, options.priority).then((buffer) => [buffer])
+        : Promise.all(samples.map((sample) => readTile(image, tx, ty, sample, reduction, options.priority))),
     );
+    decoded.forEach((p) => p.catch(() => undefined)); // failures surface where awaited, below
+    for (let k = 0; k < batch.length; k++) {
+      processTile(batch[k][0], batch[k][1], await decoded[k]);
+      options.onProgress?.(++done, total);
+    }
     const fullRows = Math.floor(Math.min(blocks.length, i + batchSize) / tileCols.length);
     if (options.onRows && fullRows > rowsReported) {
       rowsReported = fullRows;

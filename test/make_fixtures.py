@@ -175,6 +175,13 @@ write_tiff('int64_pred2.tif', zlib.compress(diff.astype('>u8').tobytes()), ew, e
            sample_format=2, compression=8, predictor=2)
 save_reference('int64_pred2.tif', i64)
 
+# LZW whose code table fills up (runs of equal values, in large tiles): geotiff.js'
+# decoder loops until it runs out of memory on these.
+runs = np.repeat(np.random.default_rng(3).integers(0, 256, 512 * 512 // 50 + 1, dtype=np.uint8), 50)[:512 * 512]
+lzw_runs = np.tile(runs.reshape(512, 512), (2, 2))
+tifffile.imwrite(path('lzw_runs.tif'), lzw_runs, tile=(512, 512), compression='lzw')
+save_reference('lzw_runs.tif', lzw_runs)
+
 f16 = (np.sin(ex / 10.0) * np.cos(ey / 8.0)).astype(np.float16)
 tifffile.imwrite(path('float16_le.tif'), f16)
 tifffile.imwrite(path('float16_be.tif'), f16, byteorder='>')
