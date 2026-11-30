@@ -354,8 +354,16 @@ async function onWorkerMessage(message: WorkerToMain): Promise<void> {
     case 'stats':
       if (message.reqId === statsRequest) {
         stats = { key: `${message.page}|${message.bands.join(',')}`, data: message.stats };
-        updateRangeInputs();
-        drawHistogram();
+        const page = currentPage();
+        const known = page && shownStats(page);
+        if (toneChoice === 'custom' && !customRange && page && known) {
+          // "Custom" was chosen before the range shown was known: start from it.
+          customRange = union(viewRanges(page, validBands(page, bands), 'minmax', null, known.stretch));
+          displayChanged();
+        } else {
+          updateRangeInputs();
+          drawHistogram();
+        }
       }
       break;
   }
@@ -720,9 +728,10 @@ function union(ranges: [number, number][]): [number, number] {
   return [Math.min(...ranges.map((r) => r[0])), Math.max(...ranges.map((r) => r[1]))];
 }
 
+/** Asks for the statistics of the view, which the histogram shows (rendering computes its own). */
 function requestStats(): void {
   const page = currentPage();
-  if (!page || page.unsupported || !worker) {
+  if (!page || page.unsupported || !worker || !histogramOpen) {
     return;
   }
   const key = statsKey(page);
@@ -865,6 +874,7 @@ function setCustomRange(range: [number, number], delay: number): void {
 function setHistogramOpen(open: boolean): void {
   histogramOpen = open;
   updateDisplayControls();
+  requestStats();
   drawHistogram();
   scheduleSave();
 }

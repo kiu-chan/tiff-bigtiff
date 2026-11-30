@@ -1,4 +1,4 @@
-import { isAdjustable, viewRanges } from '../shared/display';
+import { effectiveTone, isAdjustable, viewRanges } from '../shared/display';
 import type { ByteRange, DisplaySpec, MainToWorker, TileSpec, ViewStats, WorkerToMain } from '../shared/protocol';
 import { setJpeg2000Wasm } from './jpeg2000';
 import { MessageSource } from './messageSource';
@@ -265,7 +265,9 @@ async function renderTile(job: Job): Promise<void> {
   const view = viewOf(page, display.bands, display.colormap);
   const colours = view.samples.slice(0, view.colors);
   const adjustable = isAdjustable(page.info, view.bands);
-  if (adjustable) {
+  // Only a stretch from the statistics needs them; the full range and a custom one do not.
+  const tone = effectiveTone(page.info, view.bands, display.tone, display.range);
+  if (adjustable && (tone === 'minmax' || tone === 'percentile')) {
     await ensureStats(tiff, job.page, colours);
   }
   const ranges = viewRanges(page.info, view.bands, display.tone, display.range, (adjustable && viewStats(page, view)) || []);
