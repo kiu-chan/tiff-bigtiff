@@ -896,6 +896,12 @@ const MAX_BATCH_TILES = 8;
 const SMALL_BATCH_BYTES = 8 * 1024 * 1024;
 /** Recently decoded tiles are kept, since neighbouring display tiles often share them. */
 const TILE_CACHE_BYTES = 192 * 1024 * 1024;
+/**
+ * Decoder threads sum the blocks they decode when each output pixel averages
+ * at least this many of their pixels (see readRegion): the sums are then a
+ * fraction of the block's size.
+ */
+const BLOCKWISE_FACTOR = 4;
 
 export interface RegionResult {
   data: Sample[];
@@ -1261,8 +1267,15 @@ function float16(bits: number): number {
   return sign * 2 ** (exponent - 15) * (1 + fraction / 1024);
 }
 
+/** A SampleLayout without its reader: what a decoder thread is sent. */
+type PlaneLayout = Omit<SampleLayout, 'read'>;
+
+function planeLayout({ format, bytes, pixelStride, byteOffset, littleEndian }: SampleLayout): PlaneLayout {
+  return { format, bytes, pixelStride, byteOffset, littleEndian };
+}
+
 /** One sample of every pixel of a decoded tile, viewed in place when the layout allows it. */
-function samplePlane(layout: SampleLayout, buffer: ArrayBufferLike, pixels: number): Plane {
+function samplePlane(layout: PlaneLayout, buffer: ArrayBufferLike, pixels: number): Plane {
   const { format, bytes, pixelStride, byteOffset, littleEndian } = layout;
   const Ctor = TYPED_ARRAYS[format]?.[bytes];
   if (
@@ -1279,11 +1292,12 @@ function samplePlane(layout: SampleLayout, buffer: ArrayBufferLike, pixels: numb
   }
   // Other byte order, float16, 24- or 64-bit integers: convert through a DataView.
   const view = new DataView(buffer as ArrayBuffer);
+  const read = valueReader(format, bytes, littleEndian);
   const available = Math.floor((buffer.byteLength - byteOffset - bytes) / pixelStride) + 1;
   const count = Math.max(0, Math.min(pixels, available));
   const array = new Float64Array(count);
   for (let i = 0, offset = byteOffset; i < count; i++, offset += pixelStride) {
-    array[i] = layout.read(view, offset);
+    array[i] = read(view, offset);
   }
   return { array, stride: 1, offset: 0 };
 }
@@ -1292,6 +1306,190 @@ function samplePlane(layout: SampleLayout, buffer: ArrayBufferLike, pixels: numb
 function sampleAt(layout: SampleLayout, buffer: ArrayBufferLike, pixel: number): number {
   const offset = pixel * layout.pixelStride + layout.byteOffset;
   return offset + layout.bytes <= buffer.byteLength ? layout.read(new DataView(buffer as ArrayBuffer), offset) : NaN;
+}
+
+// ---------------------------------------------------------------------------
+// Box filter
+// ---------------------------------------------------------------------------
+
+/**
+ * A block's part in the box filter of a region (see readRegion), in a form
+ * that can be sent with the block to a decoder thread, to sum it there.
+ */
+export interface SumRequest {
+  /** The region: `window` (x0, y0, x1, y1) of the image read, resampled to ow × oh. */
+  window: PixelWindow;
+  ow: number;
+  oh: number;
+  /** The block: its top left pixel, width (a tile's) and height, at full size. */
+  tileX: number;
+  tileY: number;
+  tw: number;
+  blockHeight: number;
+  /** It was decoded at 1/reduction of its size (1, 2, 4 or 8). */
+  reduction: number;
+  /** The samples summed, in order: where each is in the block (in a block of its own, for separate planes). */
+  layouts: PlaneLayout[];
+  /** Pixels whose first sample is NoData (or NaN) are left out. */
+  noData: number | null;
+}
+
+/** A block's sums: for each output pixel it covers (a rectangle), the sum of each sample over its pixels there, and their count. */
+export interface BlockSums {
+  ox: number;
+  oy: number;
+  width: number;
+  height: number;
+  sums: Float32Array[];
+  counts: Uint32Array;
+}
+
+/** Where sums go: arrays of `stride` values per row, whose first is output pixel (ox, oy). */
+interface SumTarget {
+  sums: Float32Array[];
+  counts: Uint32Array;
+  stride: number;
+  ox: number;
+  oy: number;
+}
+
+/** The output column (or row) of the pixel `i` pixels into a window `size` pixels wide, resampled to `out`. */
+function outIndex(i: number, size: number, out: number): number {
+  return Math.min(out - 1, Math.floor((i * out) / size));
+}
+
+/** The pixels of a block in its region, [cx0, cy0, cx1, cy1]; undefined if none. */
+function blockClip({ window: [x0, y0, x1, y1], tileX, tileY, tw, blockHeight }: SumRequest): PixelWindow | undefined {
+  const cx0 = Math.max(x0, tileX);
+  const cx1 = Math.min(x1, tileX + tw);
+  const cy0 = Math.max(y0, tileY);
+  const cy1 = Math.min(y1, tileY + blockHeight);
+  return cx1 > cx0 && cy1 > cy0 ? [cx0, cy0, cx1, cy1] : undefined;
+}
+
+/** What adding the pixels of a block takes, worked out once per block (see sumPixels). */
+interface BlockPass {
+  planes: Plane[];
+  /** The output column of each column of the block as decoded, from its first in the region. */
+  columns: Int32Array;
+  cols: number;
+  /** The block's rows (as decoded) in the region, and the output row of each. */
+  ry0: number;
+  rows: Int32Array;
+  /** First column of the block in the region, and pixels per row (as decoded). */
+  rx0: number;
+  rtw: number;
+  noData: number | null;
+}
+
+let columnsScratch = new Int32Array(512);
+let rowsScratch = new Int32Array(512);
+
+/** The pixels of a block in its region, and the output pixel each goes to: that of its centre. */
+function blockPass(request: SumRequest, buffers: ArrayBufferLike[], [cx0, cy0, cx1, cy1]: PixelWindow): BlockPass {
+  const { window: [x0, y0, x1, y1], ow, oh, tileX, tileY, tw, blockHeight, reduction, noData } = request;
+  const shift = Math.log2(reduction);
+  const half = reduction >> 1;
+  const rtw = tw / reduction;
+  const pixels = rtw * Math.ceil(blockHeight / reduction);
+  const planes = request.layouts.map((layout, s) => samplePlane(layout, buffers.length === 1 ? buffers[0] : buffers[s], pixels));
+  const rx0 = (cx0 - tileX) >> shift;
+  const cols = ((cx1 - tileX + reduction - 1) >> shift) - rx0;
+  const ry0 = (cy0 - tileY) >> shift;
+  const count = ((cy1 - tileY + reduction - 1) >> shift) - ry0;
+  if (columnsScratch.length < cols) columnsScratch = new Int32Array(cols);
+  if (rowsScratch.length < count) rowsScratch = new Int32Array(count);
+  for (let k = 0; k < cols; k++) {
+    columnsScratch[k] = outIndex(Math.min(cx1 - 1, Math.max(cx0, tileX + ((rx0 + k) << shift) + half)) - x0, x1 - x0, ow);
+  }
+  for (let r = 0; r < count; r++) {
+    rowsScratch[r] = outIndex(Math.min(cy1 - 1, Math.max(cy0, tileY + ((ry0 + r) << shift) + half)) - y0, y1 - y0, oh);
+  }
+  return { planes, columns: columnsScratch, cols, ry0, rows: rowsScratch.subarray(0, count), rx0, rtw, noData };
+}
+
+/**
+ * Adds the pixels of a block to the output pixels they go to in `target`, row
+ * after row, but for pixels whose first sample is NaN or NoData. (readRegion
+ * does the same in place, in its own loops: the order is the same.)
+ */
+function sumPixels(pass: BlockPass, target: SumTarget): void {
+  const { planes, columns, cols, rows, ry0, rx0, rtw, noData } = pass;
+  const { sums, counts: cnt, stride, ox, oy } = target;
+  const { array: a0, stride: s0, offset: o0 } = planes[0];
+  const sum0 = sums[0];
+  // Up to two more samples (RGB) in local variables; any others through the arrays.
+  const { array: a1, stride: s1, offset: o1 } = planes[1] ?? planes[0];
+  const { array: a2, stride: s2, offset: o2 } = planes[2] ?? planes[0];
+  const sum1 = sums[1] ?? sum0;
+  const sum2 = sums[2] ?? sum0;
+  const more = planes.length;
+  for (let r = 0; r < rows.length; r++) {
+    const base = (rows[r] - oy) * stride - ox;
+    const p0 = (ry0 + r) * rtw + rx0;
+    if (more === 1) {
+      for (let k = 0, i = p0 * s0 + o0; k < cols; k++, i += s0) {
+        const v = a0[i];
+        if (v !== v || v === noData) continue;
+        const o = base + columns[k];
+        cnt[o]++;
+        sum0[o] += v;
+      }
+    } else if (more === 3) {
+      for (let k = 0, p = p0; k < cols; k++, p++) {
+        const v = a0[p * s0 + o0];
+        if (v !== v || v === noData) continue;
+        const o = base + columns[k];
+        cnt[o]++;
+        sum0[o] += v;
+        sum1[o] += a1[p * s1 + o1];
+        sum2[o] += a2[p * s2 + o2];
+      }
+    } else {
+      for (let k = 0, p = p0; k < cols; k++, p++) {
+        const v = a0[p * s0 + o0];
+        if (v !== v || v === noData) continue;
+        const o = base + columns[k];
+        cnt[o]++;
+        sum0[o] += v;
+        for (let s = 1; s < more; s++) {
+          const plane = planes[s];
+          sums[s][o] += plane.array[p * plane.stride + plane.offset];
+        }
+      }
+    }
+  }
+}
+
+/** The sums of a decoded block over its part of a region (on a decoder thread); undefined if it has none. */
+export function sumBlock(request: SumRequest, buffers: ArrayBufferLike[]): BlockSums | undefined {
+  const clip = blockClip(request);
+  if (!clip) return undefined;
+  const pass = blockPass(request, buffers, clip);
+  const { columns, cols, rows } = pass;
+  const ox = columns[0];
+  const oy = rows[0];
+  const width = columns[cols - 1] + 1 - ox;
+  const height = rows[rows.length - 1] + 1 - oy;
+  const sums = request.layouts.map(() => new Float32Array(width * height));
+  const counts = new Uint32Array(width * height);
+  sumPixels(pass, { sums, counts, stride: width, ox, oy });
+  return { ox, oy, width, height, sums, counts };
+}
+
+/** Adds a block's sums to those of its region. */
+function addSums(block: BlockSums, target: SumTarget): void {
+  const { width, height } = block;
+  for (let r = 0; r < height; r++) {
+    const o = (block.oy + r - target.oy) * target.stride + block.ox - target.ox;
+    const p = r * width;
+    for (let c = 0; c < width; c++) target.counts[o + c] += block.counts[p + c];
+    for (let s = 0; s < target.sums.length; s++) {
+      const to = target.sums[s];
+      const from = block.sums[s];
+      for (let c = 0; c < width; c++) to[o + c] += from[p + c];
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1454,12 +1652,20 @@ export interface DecodeTask {
   reduction: number;
   /** Urgency (lower first) among the blocks waiting for a thread. */
   priority: () => number;
+  /** The block's sums for a region, to make once it is decoded. */
+  sums?: SumRequest;
+}
+
+/** A decoded block, and its sums if they were asked for and made with it. */
+export interface DecodedBlock {
+  data: ArrayBufferLike;
+  sums?: BlockSums;
 }
 
 /** Decoder threads (see pool.ts). */
 export interface DecodeThreads {
-  /** Decodes a block on a thread, or with `here` (this thread's decoder) when none can take it. */
-  decode(task: DecodeTask, here: () => Promise<ArrayBufferLike>): Promise<ArrayBufferLike>;
+  /** Decodes a block on a thread, or with `here` (this thread's decoder, without sums) when none can take it. */
+  decode(task: DecodeTask, here: () => Promise<ArrayBufferLike>): Promise<DecodedBlock>;
 }
 
 let decodeThreads: DecodeThreads | undefined;
@@ -1472,14 +1678,34 @@ export function setDecodeThreads(threads: DecodeThreads | undefined): void {
 /** Larger compressed blocks (huge strips) are decoded here: a copy for a thread would hold one twice. */
 const MAX_THREAD_BLOCK_BYTES = 128 * 1024 * 1024;
 
-/** Decodes a block of an image, on a decoder thread if there are any. */
-function decodeBlock(decoding: ImageDecoding, buffer: ArrayBufferLike, reduction: number, priority: () => number): Promise<ArrayBufferLike> {
+/** Decodes a block of an image, on a decoder thread if there are any, which then makes the block's `sums` too. */
+async function decodeBlock(
+  decoding: ImageDecoding,
+  buffer: ArrayBufferLike,
+  reduction: number,
+  priority: () => number,
+  sums?: SumRequest,
+): Promise<DecodedBlock> {
   const here = () => (reduction === 1 ? decoding.local.decode(buffer) : decoding.local.decodeScaled(buffer, reduction));
   // Uncompressed blocks need no decoding; empty ones (never written) neither.
   if (!decodeThreads || decoding.spec.compression === 1 || buffer.byteLength === 0 || buffer.byteLength > MAX_THREAD_BLOCK_BYTES) {
-    return here();
+    return { data: await here() };
   }
-  return decodeThreads.decode({ key: decoding.key, spec: decoding.spec, buffer: buffer as ArrayBuffer, reduction, priority }, here);
+  return decodeThreads.decode({ key: decoding.key, spec: decoding.spec, buffer: buffer as ArrayBuffer, reduction, priority, sums }, here);
+}
+
+/**
+ * Whether geotiff.js unpacks decoded blocks of `image` (samples of unusual
+ * sizes, e.g. 12 bits) after decoding: decoder threads then have not seen
+ * their values, and cannot sum them.
+ */
+function unpackedAfterDecoding(image: GeoTIFFImage): boolean {
+  if (isWide(image)) {
+    return false; // decoded here, not by geotiff.js (decodeWide)
+  }
+  const format = image.getSampleFormat(0);
+  const bits = image.getBitsPerSample(0);
+  return !(((format === 1 || format === 2) && bits <= 32 && bits % 8 === 0) || (format === 3 && (bits === 16 || bits === 32 || bits === 64)));
 }
 
 /**
@@ -1567,7 +1793,9 @@ async function decodeWide(
 
 /**
  * Decodes one tile or strip (one sample plane when planar), optionally at
- * 1/`reduction` of its size. Recently decoded tiles come from a cache.
+ * 1/`reduction` of its size. Recently decoded tiles come from a cache. If the
+ * block is decoded on a decoder thread for this call, the thread makes its
+ * `sums` too (see readRegion); otherwise they are left to the caller.
  */
 async function readTile(
   image: GeoTIFFImage,
@@ -1576,39 +1804,49 @@ async function readTile(
   sample: number,
   reduction: number,
   priority: () => number = () => 0,
-): Promise<ArrayBufferLike> {
+  sums?: SumRequest,
+): Promise<DecodedBlock> {
   const key = `${imageId(image)}/${tx}/${ty}/${sample}/${reduction}`;
   const cached = tileCache.get(key);
   if (cached) {
     tileCache.delete(key);
     tileCache.set(key, cached);
-    return cached;
+    return { data: cached };
   }
   if (largeBlock?.key === key) {
-    return largeBlock.data;
+    return { data: largeBlock.data };
   }
   let pending = tilesDecoding.get(key);
+  let own: Promise<DecodedBlock> | undefined;
   if (!pending) {
     // Parts of uncompressed strips need no decoding: they are not held back by
     // the limit on decodes in flight, so that a batch of them is one round trip.
     const limited = !choppedImages.has(image);
-    pending = (async () => {
+    own = (async () => {
       if (limited) await acquireTileRead(priority);
       try {
         const decoding = await decoderFor(image);
-        const decode = (buffer: ArrayBufferLike) => decodeBlock(decoding, buffer, reduction, priority);
+        let made: BlockSums | undefined;
+        const decode = async (buffer: ArrayBufferLike) => {
+          const block = await decodeBlock(decoding, buffer, reduction, priority, sums);
+          made = block.sums;
+          return block.data;
+        };
+        let data: ArrayBufferLike;
         if (reduction !== 1) {
-          return decode(await readTileBytes(image, tx, ty, sample));
+          data = await decode(await readTileBytes(image, tx, ty, sample));
+        } else if (isWide(image)) {
+          data = await decodeWide(image, ty, await readTileBytes(image, tx, ty, sample), decode);
+        } else {
+          // geotiff.js reads the block, and unpacks samples of unusual sizes (e.g. 12 bits) once decoded.
+          data = (await image.getTileOrStrip(tx, ty, sample, { decode } as never)).data;
         }
-        if (isWide(image)) {
-          return decodeWide(image, ty, await readTileBytes(image, tx, ty, sample), decode);
-        }
-        // geotiff.js reads the block, and unpacks samples of unusual sizes (e.g. 12 bits) once decoded.
-        return (await image.getTileOrStrip(tx, ty, sample, { decode } as never)).data;
+        return { data, sums: made };
       } finally {
         if (limited) releaseTileRead();
       }
     })();
+    pending = own.then((block) => block.data);
     tilesDecoding.set(key, pending);
   }
   try {
@@ -1624,7 +1862,7 @@ async function readTile(
         tileCacheBytes -= oldData.byteLength;
       }
     }
-    return data;
+    return own ? { data, sums: (await own).sums } : { data };
   } finally {
     tilesDecoding.delete(key);
   }
@@ -1690,6 +1928,7 @@ export async function readRegion(
   const average = !exact && page.info.averaged && ww * wh <= AVERAGE_LIMIT;
   const noData = page.noDataSample;
 
+  // Averaging: the output pixel of each column and row of the window. Sampling: the image pixel of each output column and row.
   let srcX: Int32Array | null = null;
   let srcY: Int32Array | null = null;
   let dstX: Int32Array | null = null;
@@ -1697,8 +1936,8 @@ export async function readRegion(
   if (average) {
     dstX = new Int32Array(ww);
     dstY = new Int32Array(wh);
-    for (let i = 0; i < ww; i++) dstX[i] = Math.min(ow - 1, Math.floor((i * ow) / ww));
-    for (let i = 0; i < wh; i++) dstY[i] = Math.min(oh - 1, Math.floor((i * oh) / wh));
+    for (let i = 0; i < ww; i++) dstX[i] = outIndex(i, ww, ow);
+    for (let i = 0; i < wh; i++) dstY[i] = outIndex(i, wh, oh);
   } else {
     srcX = new Int32Array(ow);
     srcY = new Int32Array(oh);
@@ -1719,6 +1958,17 @@ export async function readRegion(
   const half = reduction >> 1;
   const rtw = tw / reduction;
   const planar = image.planarConfiguration;
+  // Averaging: decoder threads make the sums of the compressed blocks they decode,
+  // when each output pixel averages several pixels of a block (adding the sums is
+  // then little work); not where a pixel's samples are in several blocks, or
+  // geotiff.js unpacks the decoded values. The region's sums are the same either
+  // way (see processTile), and whether threads are on or off.
+  const sumOnThreads =
+    average &&
+    ww * wh >= BLOCKWISE_FACTOR * reduction * reduction * ow * oh &&
+    planar === 1 &&
+    !unpackedAfterDecoding(image) &&
+    (await decoderFor(image)).spec.compression !== 1;
   const tileBytes = (tw * th * image.getBytesPerPixel()) / (reduction * reduction);
   const batchSize = Math.max(
     1,
@@ -1730,12 +1980,34 @@ export async function readRegion(
     const { format, bytes } = layout[samples[s]];
     return format === 1 && bytes === 1 ? Uint8Array : format === 1 && bytes === 2 ? Uint16Array : Float32Array;
   };
-  const out: Sample[] = samples.map((_, s) => (average ? new Float32Array(n) : new (nearestType(s))(n)));
-  const counts = average ? new Uint32Array(n) : null;
+  // Sampled values, or (averaging) the sums of each sample and how many pixels each output pixel has.
+  const out: Sample[] = average ? [] : samples.map((_, s) => new (nearestType(s))(n));
+  const sums = average ? samples.map(() => new Float32Array(n)) : [];
+  const counts = new Uint32Array(average ? n : 0);
+  const target: SumTarget = { sums, counts, stride: ow, ox: 0, oy: 0 };
+  /** Sums of output pixels a block shares with blocks before it, put aside while it is added. */
+  let aside = samples.map(() => new Float32Array(0));
+  const layouts = samples.map((sample) => planeLayout(layout[sample]));
+  const sumRequest = (tx: number, ty: number): SumRequest => ({
+    window,
+    ow,
+    oh,
+    tileX: tx * tw,
+    tileY: ty * th,
+    tw,
+    blockHeight: image.getBlockHeight(ty),
+    reduction,
+    layouts,
+    noData,
+  });
   /** Per tile: the output column of each tile column (averaging), or the reverse (sampling). */
   const columns = new Int32Array(Math.max(rtw, ow) + 1);
 
-  const processTile = (tx: number, ty: number, buffers: ArrayBufferLike[]) => {
+  const processTile = (tx: number, ty: number, buffers: ArrayBufferLike[], made: BlockSums | undefined) => {
+    if (made) {
+      addSums(made, target);
+      return;
+    }
     const tileX = tx * tw;
     const tileY = ty * th;
     const blockHeight = image.getBlockHeight(ty);
@@ -1745,7 +2017,7 @@ export async function readRegion(
     const cy1 = Math.min(y1, tileY + blockHeight);
     if (cx1 <= cx0 || cy1 <= cy0) return;
     const pixels = rtw * Math.ceil(blockHeight / reduction);
-    const planes = samples.map((sample, s) => samplePlane(layout[sample], planar === 1 ? buffers[0] : buffers[s], pixels));
+    const planes = layouts.map((plane, s) => samplePlane(plane, planar === 1 ? buffers[0] : buffers[s], pixels));
 
     if (average) {
       // Each (possibly reduced) tile pixel goes to the output pixel of its centre.
@@ -1758,18 +2030,45 @@ export async function readRegion(
       for (let k = 0; k < cols; k++) {
         columns[k] = dstX![Math.min(cx1 - 1, Math.max(cx0, tileX + ((rx0 + k) << shift) + half)) - x0];
       }
-      const cnt = counts!;
+      const rowOf = (ry: number) => dstY![Math.min(cy1 - 1, Math.max(cy0, tileY + (ry << shift) + half)) - y0];
+      // Where decoder threads sum tiles (sumOnThreads), each output pixel gets the sum of
+      // a tile's pixels in it in one addition, as from sumBlock and addSums, so that the
+      // sums do not depend on where each tile was summed: output pixels the tile shares
+      // with tiles before it (its first row and column, above and on the left) have their
+      // sums so far put aside, and added back once the tile's are made; the others are
+      // its alone.
+      const firstColumn = columns[0];
+      const firstRow = rowOf(ry0);
+      const shareLeft = sumOnThreads && tileX > x0 && dstX![Math.max(x0, tileX - reduction + half) - x0] === firstColumn;
+      const shareTop = sumOnThreads && tileY > y0 && dstY![Math.max(y0, tileY - reduction + half) - y0] === firstRow;
+      const topWidth = shareTop ? columns[cols - 1] - firstColumn + 1 : 0;
+      const leftHeight = shareLeft ? rowOf(ry1 - 1) - firstRow + 1 - (shareTop ? 1 : 0) : 0;
+      const topIndex = firstRow * ow + firstColumn;
+      const leftIndex = topIndex + (shareTop ? ow : 0);
+      if (topWidth + leftHeight > aside[0].length) aside = samples.map(() => new Float32Array(topWidth + leftHeight));
+      for (let s = 0; s < sums.length && topWidth + leftHeight > 0; s++) {
+        const sum = sums[s];
+        const kept = aside[s];
+        for (let c = 0; c < topWidth; c++) {
+          kept[c] = sum[topIndex + c];
+          sum[topIndex + c] = 0;
+        }
+        for (let r = 0, o = leftIndex; r < leftHeight; r++, o += ow) {
+          kept[topWidth + r] = sum[o];
+          sum[o] = 0;
+        }
+      }
+      const cnt = counts;
       const { array: a0, stride: s0, offset: o0 } = planes[0];
-      const sum0 = out[0];
+      const sum0 = sums[0];
       // Up to two more samples (RGB) in local variables; any others through the arrays.
       const { array: a1, stride: s1, offset: o1 } = planes[1] ?? planes[0];
       const { array: a2, stride: s2, offset: o2 } = planes[2] ?? planes[0];
-      const sum1 = out[1] ?? sum0;
-      const sum2 = out[2] ?? sum0;
+      const sum1 = sums[1] ?? sum0;
+      const sum2 = sums[2] ?? sum0;
       const more = planes.length;
       for (let ry = ry0; ry < ry1; ry++) {
-        const sy = Math.min(cy1 - 1, Math.max(cy0, tileY + (ry << shift) + half));
-        const oyBase = dstY![sy - y0] * ow;
+        const oyBase = rowOf(ry) * ow;
         const p0 = ry * rtw + rx0;
         if (more === 1) {
           for (let k = 0, i = p0 * s0 + o0; k < cols; k++, i += s0) {
@@ -1798,38 +2097,46 @@ export async function readRegion(
             sum0[o] += v;
             for (let s = 1; s < more; s++) {
               const plane = planes[s];
-              out[s][o] += plane.array[p * plane.stride + plane.offset];
+              sums[s][o] += plane.array[p * plane.stride + plane.offset];
             }
           }
         }
       }
-    } else {
-      const ox0 = lowerBound(srcX!, cx0);
-      const ox1 = lowerBound(srcX!, cx1);
-      const oy0 = lowerBound(srcY!, cy0);
-      const oy1 = lowerBound(srcY!, cy1);
-      const cols = ox1 - ox0;
-      // The tile column of each output column; at full size they follow one another.
-      for (let k = 0; k < cols; k++) columns[k] = (srcX![ox0 + k] - tileX) >> shift;
-      const consecutive = cols > 0 && columns[cols - 1] - columns[0] === cols - 1;
-      for (let s = 0; s < planes.length; s++) {
-        const { array, stride, offset } = planes[s];
-        const dst = out[s];
-        for (let oy = oy0; oy < oy1; oy++) {
-          const rowBase = ((srcY![oy] - tileY) >> shift) * rtw;
-          const dstBase = oy * ow + ox0;
-          if (consecutive && stride === 1) {
-            // A run of values, copied at once (a short one, at the end of a cut-off block, below).
-            const start = rowBase + columns[0] + offset;
-            const run = array.subarray(start, start + cols);
-            if (run.length === cols) {
-              (dst as NumericArray).set(run, dstBase);
-              continue;
-            }
+      for (let s = 0; s < sums.length && topWidth + leftHeight > 0; s++) {
+        const sum = sums[s];
+        const kept = aside[s];
+        for (let c = 0; c < topWidth; c++) sum[topIndex + c] = kept[c] + sum[topIndex + c];
+        for (let r = 0, o = leftIndex; r < leftHeight; r++, o += ow) sum[o] = kept[topWidth + r] + sum[o];
+      }
+      return;
+    }
+
+    // Sampling: the value of the image pixel nearest each output pixel's centre.
+    const ox0 = lowerBound(srcX!, cx0);
+    const ox1 = lowerBound(srcX!, cx1);
+    const oy0 = lowerBound(srcY!, cy0);
+    const oy1 = lowerBound(srcY!, cy1);
+    const cols = ox1 - ox0;
+    // The tile column of each output column; at full size they follow one another.
+    for (let k = 0; k < cols; k++) columns[k] = (srcX![ox0 + k] - tileX) >> shift;
+    const consecutive = cols > 0 && columns[cols - 1] - columns[0] === cols - 1;
+    for (let s = 0; s < planes.length; s++) {
+      const { array, stride, offset } = planes[s];
+      const dst = out[s];
+      for (let oy = oy0; oy < oy1; oy++) {
+        const rowBase = ((srcY![oy] - tileY) >> shift) * rtw;
+        const dstBase = oy * ow + ox0;
+        if (consecutive && stride === 1) {
+          // A run of values, copied at once (a short one, at the end of a cut-off block, below).
+          const start = rowBase + columns[0] + offset;
+          const run = array.subarray(start, start + cols);
+          if (run.length === cols) {
+            (dst as NumericArray).set(run, dstBase);
+            continue;
           }
-          for (let k = 0; k < cols; k++) {
-            dst[dstBase + k] = array[(rowBase + columns[k]) * stride + offset];
-          }
+        }
+        for (let k = 0; k < cols; k++) {
+          dst[dstBase + k] = array[(rowBase + columns[k]) * stride + offset];
         }
       }
     }
@@ -1839,10 +2146,10 @@ export async function readRegion(
     if (!average) {
       return out.map((a) => (a as Float32Array).subarray(0, rows * ow));
     }
-    return out.map((acc) => {
+    return sums.map((acc) => {
       const result = new Float32Array(rows * ow);
       for (let i = 0; i < result.length; i++) {
-        const c = counts![i];
+        const c = counts[i];
         result[i] = c ? acc[i] / c : NaN;
       }
       return result;
@@ -1856,8 +2163,14 @@ export async function readRegion(
     const batch = blocks.slice(i, i + batchSize);
     const decoded = batch.map(([tx, ty]) =>
       planar === 1
-        ? readTile(image, tx, ty, 0, reduction, options.priority).then((buffer) => [buffer])
-        : Promise.all(samples.map((sample) => readTile(image, tx, ty, sample, reduction, options.priority))),
+        ? readTile(image, tx, ty, 0, reduction, options.priority, sumOnThreads ? sumRequest(tx, ty) : undefined).then((block) => ({
+            buffers: [block.data],
+            sums: block.sums,
+          }))
+        : Promise.all(samples.map((sample) => readTile(image, tx, ty, sample, reduction, options.priority))).then((blocks) => ({
+            buffers: blocks.map((block) => block.data),
+            sums: undefined,
+          })),
     );
     decoded.forEach((p) => p.catch(() => undefined)); // failures surface where awaited, below
     return { batch, decoded };
@@ -1876,7 +2189,8 @@ export async function readRegion(
     const { batch, decoded } = next ?? startBatch(i);
     next = i + batchSize < blocks.length ? startBatch(i + batchSize) : undefined;
     for (let k = 0; k < batch.length; k++) {
-      processTile(batch[k][0], batch[k][1], await decoded[k]);
+      const block = await decoded[k];
+      processTile(batch[k][0], batch[k][1], block.buffers, block.sums);
       options.onProgress?.(++done, total);
     }
     const fullRows = Math.floor(Math.min(blocks.length, i + batchSize) / tileCols.length);
@@ -1904,9 +2218,9 @@ export async function readPixel(page: Page, x: number, y: number): Promise<numbe
   // The pointer readout goes ahead of rendering work.
   const urgent = () => -1;
   if (image.planarConfiguration === 2) {
-    return Promise.all(layout.map(async (sample, s) => sampleAt(sample, await readTile(image, tx, ty, s, 1, urgent), pixel)));
+    return Promise.all(layout.map(async (sample, s) => sampleAt(sample, (await readTile(image, tx, ty, s, 1, urgent)).data, pixel)));
   }
-  const buffer = await readTile(image, tx, ty, 0, 1, urgent);
+  const buffer = (await readTile(image, tx, ty, 0, 1, urgent)).data;
   return layout.map((sample) => sampleAt(sample, buffer, pixel));
 }
 

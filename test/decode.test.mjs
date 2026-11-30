@@ -867,6 +867,45 @@ await test('pages with small pyramid levels need no overview', () =>
 
 console.log('Decoder threads');
 
+await test('averaging: each output pixel is the mean of the pixels it covers, across block edges', async () => {
+  for (const name of ['rgb8_tiled_lzw_pred.tif', 'xy_rgb_large.tif', 'rgb8_planar_separate.tif', 'float32_nan_zstd_pred.tif']) {
+    await withFixture(name, async (tiff) => {
+      const page = tiff.pages[0];
+      const image = page.images[0];
+      const { width, height } = page.info;
+      const full = await lib.readRegion(page, image, [0, 0, width, height], width, height);
+      const integers = page.info.sampleFormatCode !== 3;
+      // In place (fewer than 4 pixels per output pixel), and block by block.
+      for (const [x0, y0, x1, y1, ow, oh] of [
+        [0, 0, width, height, Math.round(width / 1.5), Math.round(height / 1.5)],
+        [7, 5, width - 3, height - 9, 37, 23],
+        [0, 0, width, height, Math.round(width / 6.3), Math.round(height / 5.1)],
+      ]) {
+        const region = await lib.readRegion(page, image, [x0, y0, x1, y1], ow, oh);
+        for (let s = 0; s < full.data.length; s++) {
+          const sums = new Float64Array(ow * oh);
+          const counts = new Uint32Array(ow * oh);
+          for (let y = y0; y < y1; y++) {
+            const oy = Math.min(oh - 1, Math.floor(((y - y0) * oh) / (y1 - y0)));
+            for (let x = x0; x < x1; x++) {
+              if (Number.isNaN(full.data[0][y * width + x])) continue;
+              const o = oy * ow + Math.min(ow - 1, Math.floor(((x - x0) * ow) / (x1 - x0)));
+              sums[o] += full.data[s][y * width + x];
+              counts[o]++;
+            }
+          }
+          for (let o = 0; o < ow * oh; o++) {
+            const want = counts[o] ? Math.fround(sums[o] / counts[o]) : NaN;
+            const got = region.data[s][o];
+            const close = integers ? Object.is(got, want) : Object.is(got, want) || Math.abs(got - want) <= 1e-6 * Math.abs(want);
+            assert.ok(close, `${name} [${x0}, ${y0}, ${x1}, ${y1}] -> ${ow} x ${oh}, sample ${s}, pixel ${o}: ${got}, want ${want}`);
+          }
+        }
+      }
+    });
+  }
+});
+
 /**
  * Reads each page of a fixture as the viewer can: a view of the whole page
  * (downsampled, from a pyramid level, or decoded at reduced size), its top left
@@ -902,13 +941,15 @@ async function readAll(name) {
 await test('every compression decodes the same from what a thread is sent', async () => {
   const sent = new Set();
   // A stand-in for the decoder threads (pool.ts): each block is decoded with a
-  // decoder made from a copy of what a thread is sent, never with `here`.
+  // decoder made from a copy of what a thread is sent, never with `here`, and
+  // summed there when asked.
   const threads = {
     async decode(task) {
-      const { spec, buffer, reduction } = structuredClone({ spec: task.spec, buffer: task.buffer, reduction: task.reduction });
+      const { spec, buffer, reduction, sums } = structuredClone({ spec: task.spec, buffer: task.buffer, reduction: task.reduction, sums: task.sums });
       sent.add(spec.compression);
       const decoder = await lib.createBlockDecoder(spec);
-      return reduction === 1 ? decoder.decode(buffer) : decoder.decodeScaled(buffer, reduction);
+      const data = await (reduction === 1 ? decoder.decode(buffer) : decoder.decodeScaled(buffer, reduction));
+      return { data, sums: sums && lib.sumBlock(sums, [data]) };
     },
   };
   try {
@@ -949,16 +990,18 @@ function fakeThreads({ failAfter = Infinity, readyAfter = 0 } = {}) {
       if (!this.terminated) this.onmessage?.({ data });
     }
     postMessage(message) {
-      const { type, id, spec, buffer, reduction } = structuredClone(message);
+      const { type, id, spec, buffer, reduction, sums } = structuredClone(message);
       if (type !== 'decode') return;
       if (++this.blocks > failAfter) {
         setTimeout(() => this.terminated || this.onerror?.({ preventDefault() {} }), 1);
         return;
       }
+      if (sums) this.summed = (this.summed ?? 0) + 1;
       (async () => {
         try {
           const decoder = await lib.createBlockDecoder(spec);
-          this.reply({ type: 'decoded', id, data: await (reduction === 1 ? decoder.decode(buffer) : decoder.decodeScaled(buffer, reduction)) });
+          const data = await (reduction === 1 ? decoder.decode(buffer) : decoder.decodeScaled(buffer, reduction));
+          this.reply({ type: 'decoded', id, data, sums: sums && lib.sumBlock(sums, [data]) });
         } catch (error) {
           this.reply({ type: 'failed', id, message: error.message });
         }
@@ -986,6 +1029,47 @@ async function readWithPool(name, Thread, size) {
   }
 }
 
+await test('a region averages to the same values, whichever blocks are summed on threads', async () => {
+  // Every other block summed on a "thread" (from a copy of what it is sent), the others here.
+  let odd = false;
+  const threads = {
+    async decode(task, here) {
+      const data = await here();
+      odd = !odd;
+      return { data, sums: task.sums && odd ? lib.sumBlock(structuredClone(task.sums), [data]) : undefined };
+    },
+  };
+  for (const name of ['overview_f32.tif', 'float32_nan_zstd_pred.tif', 'xy_rgb_large.tif', 'jpeg2000_gray16.tif']) {
+    const reads = async () => {
+      const tiff = await openFixture(name);
+      try {
+        const page = tiff.pages[0];
+        const { width, height } = page.info;
+        const out = [];
+        for (const [window, ow, oh] of [
+          [[0, 0, width, height], Math.round(width / 4.3), Math.round(height / 4.7)],
+          [[13, 7, width - 5, height - 11], 29, 17],
+        ]) {
+          const { image, window: levelWindow } = lib.chooseLevel(page, window, ow);
+          const region = await lib.readRegion(page, image, levelWindow, ow, oh);
+          out.push(...region.data.map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength)));
+        }
+        return out;
+      } finally {
+        await tiff.close();
+      }
+    };
+    const here = await reads();
+    lib.setDecodeThreads(threads);
+    try {
+      const mixed = await reads();
+      mixed.forEach((values, i) => assert.ok(values.equals(here[i]), `${name}: read ${i} differs`));
+    } finally {
+      lib.setDecodeThreads(undefined);
+    }
+  }
+});
+
 await test('blocks go to the decoder threads, and come back the same', async () => {
   for (const name of ['rgb8_tiled_lzw_pred.tif', 'jpeg2000_rgb.tif', 'overview_f32.tif']) {
     const { FakeThread, started } = fakeThreads();
@@ -993,6 +1077,8 @@ await test('blocks go to the decoder threads, and come back the same', async () 
     assert.equal(started.length, 3, `${name}: threads started`);
     const blocks = started.map((t) => t.blocks);
     assert.ok(name === 'overview_f32.tif' ? blocks.every((n) => n > 0) : blocks.some((n) => n > 0), `${name}: blocks per thread ${blocks}`);
+    // Views of a sixth of their size: the threads make the blocks' sums (JPEG 2000 is decoded small instead).
+    if (name !== 'jpeg2000_rgb.tif') assert.ok(started.some((t) => t.summed > 0), `${name}: no block summed on a thread`);
   }
   // Threads that take a while to start: blocks are decoded here meanwhile.
   const { FakeThread } = fakeThreads({ readyAfter: 20 });
