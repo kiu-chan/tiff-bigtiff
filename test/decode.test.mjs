@@ -34,6 +34,7 @@ await esbuild.build({
       `export * from './src/shared/xml.ts';`,
       `export { setJpeg2000Wasm, readJpeg2000Header, Jpeg2000Decoder } from './src/webview/jpeg2000.ts';`,
       `export { setJpegXlWasm, canDecodeJpegXlNatively, JpegXlDecoder } from './src/webview/jpegxl.ts';`,
+      `export { crc32, crc64, decodeXz, LzmaDecoder } from './src/webview/lzma.ts';`,
       `export { DecodePool } from './src/webview/pool.ts';`,
     ].join('\n'),
     resolveDir: root,
@@ -223,6 +224,8 @@ for (const [name, tolerance] of [
   ['rgb8_packbits.tif', 0],
   ['rgb8_planar_separate.tif', 0],
   ['rgb8_zstd.tif', 0],
+  ['lzma_rgb.tif', 0],
+  ['lzma_libtiff_rgb.tif', 0],
   // geotiff.js upsamples JPEG chroma with nearest neighbour, libjpeg interpolates.
   ['rgb8_jpeg_rgb.tif', { mean: 2 }],
   ['bigtiff_rgb8_tiled_jpeg.tif', { mean: 2 }],
@@ -399,6 +402,10 @@ for (const name of [
   'float16_be.tif',
   'int8.tif',
   'lerc_f32.tif',
+  // LZMA as libtiff writes it (a Delta filter of 2 bytes), with a predictor, and in variants of .xz.
+  'lzma_libtiff16.tif',
+  'lzma_gray16_pred.tif',
+  'lzma_variants.tif',
 ]) {
   await test(name, () =>
     withFixture(name, async (tiff) => {
@@ -861,6 +868,60 @@ await test('a broken JPEG XL tile is reported, and the next one decodes', () =>
     broken.fill(0x55, 100, 300);
     await decoder.decode(broken.buffer).catch(() => undefined); // damaged data: an error or noise
     assert.deepEqual(Array.from(new Uint8Array(await decoder.decode(tile.buffer)).slice(0, 3)), [0, 0, 0]);
+  }),
+);
+
+console.log('LZMA');
+await test('the checks of .xz: CRC-32 and CRC-64', () => {
+  const digits = new TextEncoder().encode('123456789');
+  assert.equal(lib.crc32(digits), 0xcbf43926);
+  assert.deepEqual(lib.crc64(digits), [0xdf1939fa, 0x995dc9bb]);
+});
+
+await test('LZMA: damaged, cut short, refused and larger blocks', () =>
+  withFixture('lzma_libtiff_rgb.tif', async (tiff) => {
+    // The first strip, as libtiff wrote it: a Delta filter, then LZMA2, without a check.
+    const fd = tiff.pages[0].images[0].getFileDirectory();
+    const [offset, length] = (await Promise.all([fd.loadValueIndexed('StripOffsets', 0), fd.loadValueIndexed('StripByteCounts', 0)])).map(Number);
+    const strip = new Uint8Array(readFileSync(join(fixtures, 'lzma_libtiff_rgb.tif')).subarray(offset, offset + length));
+    const rows = Number(await fd.loadValue('RowsPerStrip'));
+    const size = 400 * 3 * rows;
+    const want = Buffer.from(loadNpy('rgb8_reference.npy').data.subarray(0, size));
+    assert.ok(Buffer.from(lib.decodeXz(strip, size)).equals(want));
+    // Room for less: what fits, as libtiff decodes it. Room for more: what there is.
+    assert.ok(Buffer.from(lib.decodeXz(strip, 1000)).equals(want.subarray(0, 1000)));
+    assert.equal(lib.decodeXz(strip, size + 100).length, size);
+
+    const decoder = new lib.LzmaDecoder({ tileWidth: 400, tileHeight: rows, planarConfiguration: 1, bitsPerSample: [8, 8, 8], predictor: 1 });
+    await assert.rejects(decoder.decode(strip.slice(1).buffer), /^Error: LZMA: a block is not an \.xz stream\.$/);
+    await assert.rejects(decoder.decode(strip.slice(0, strip.length >> 1).buffer), /^Error: LZMA: the data ends early\.$/);
+    const damaged = strip.slice();
+    damaged[strip.length >> 1] ^= 0x10;
+    await assert.rejects(decoder.decode(damaged.buffer), /^Error: LZMA: the data is damaged\.$/);
+    // A filter for executable code (x86 BCJ) in place of Delta, its header's CRC-32 made right.
+    const refused = strip.slice();
+    const headerEnd = 12 + (refused[12] + 1) * 4 - 4;
+    assert.equal(refused[14], 0x03);
+    refused[14] = 0x04;
+    new DataView(refused.buffer).setUint32(headerEnd, lib.crc32(refused, 12, headerEnd), true);
+    await assert.rejects(decoder.decode(refused.buffer), /^Error: LZMA: filter 0x4 is not supported \(only Delta and LZMA2 are\)\.$/);
+    // The decoder is not left broken.
+    assert.ok(Buffer.from(new Uint8Array(await decoder.decode(strip.buffer))).equals(want));
+  }),
+);
+
+await test('LZMA: a block that fails its check is reported', () =>
+  withFixture('lzma_variants.tif', async (tiff) => {
+    const fd = tiff.pages[0].images[0].getFileDirectory();
+    const file = readFileSync(join(fixtures, 'lzma_variants.tif'));
+    for (const [strip, check] of [[1, 'CRC-32'], [5, 'CRC-64']]) {
+      const [offset, length] = (await Promise.all([fd.loadValueIndexed('StripOffsets', strip), fd.loadValueIndexed('StripByteCounts', strip)])).map(Number);
+      const stream = new Uint8Array(file.subarray(offset, offset + length));
+      // The check comes last before the index, whose size the footer gives.
+      const indexSize = (new DataView(stream.buffer).getUint32(length - 8, true) + 1) * 4;
+      stream[length - 12 - indexSize - 1] ^= 1;
+      assert.throws(() => lib.decodeXz(stream, 400 * 50), new RegExp(`^Error: LZMA: a block fails its check \\(${check}\\)\\.$`));
+    }
   }),
 );
 
@@ -1567,7 +1628,7 @@ await test('every compression decodes the same from what a thread is sent', asyn
     lib.setDecodeThreads(undefined);
   }
   // Uncompressed blocks stay: there is nothing to decode. (WebP needs a browser: see the browser tests.)
-  assert.deepEqual([...sent].sort((a, b) => a - b), [2, 3, 4, 5, 7, 8, 32773, 32946, 33003, 33005, 34712, 34887, 50000, 50002, 52546]);
+  assert.deepEqual([...sent].sort((a, b) => a - b), [2, 3, 4, 5, 7, 8, 32773, 32946, 33003, 33005, 34712, 34887, 34925, 50000, 50002, 52546]);
 });
 
 /**

@@ -3,6 +3,7 @@
 Requires: numpy, tifffile, imagecodecs, Pillow (with libtiff); see requirements.txt.
 Usage: python3 test/make_fixtures.py
 """
+import lzma
 import os
 import struct
 import zlib
@@ -437,6 +438,41 @@ tifffile.imwrite(path('jpegxl_float32.tif'), np.nan_to_num(f32), compression='jp
                  tile=(128, 128))
 tifffile.imwrite(path('jpegxl_rgba.tif'), rgba, photometric='rgb', extrasamples=['unassalpha'], compression='jpegxl',
                  compressionargs=lossless, tile=(128, 128))
+
+# LZMA (compression 34925): an .xz stream a block. As imagecodecs writes it (LZMA2,
+# CRC-64), and as libtiff does (through Pillow: a Delta filter of the sample size
+# first, no check); with a predictor, in a big-endian file.
+tifffile.imwrite(path('lzma_rgb.tif'), rgb8, photometric='rgb', compression='lzma', tile=(128, 128))
+pil_rgb.save(path('lzma_libtiff_rgb.tif'), compression='lzma')
+Image.fromarray(gray16).save(path('lzma_libtiff16.tif'), compression='lzma')
+save_reference('lzma_libtiff16.tif', gray16)
+tifffile.imwrite(path('lzma_gray16_pred.tif'), gray16, compression='lzma', predictor=True, rowsperstrip=64, byteorder='>')
+save_reference('lzma_gray16_pred.tif', gray16)
+# Strips that use more of the format: each kind of check, two streams with stream
+# padding between them, two Delta filters and other LZMA parameters, and noise,
+# which LZMA2 stores uncompressed.
+lzma_gray = gray8.copy()
+lzma_gray[250:] = np.random.default_rng(7).integers(0, 256, (50, w), dtype=np.uint8)
+lzma_strips = [lzma_gray[i:i + 50].tobytes() for i in range(0, h, 50)]
+
+
+def xz(data, **args):
+    return lzma.compress(data, format=lzma.FORMAT_XZ, **args)
+
+
+lzma_streams = [
+    xz(lzma_strips[0], check=lzma.CHECK_NONE, filters=[{'id': lzma.FILTER_DELTA, 'dist': 1}, {'id': lzma.FILTER_LZMA2}]),
+    xz(lzma_strips[1], check=lzma.CHECK_CRC32),
+    xz(lzma_strips[2], check=lzma.CHECK_SHA256),
+    xz(lzma_strips[3][:7000]) + bytes(8) + xz(lzma_strips[3][7000:], check=lzma.CHECK_NONE),
+    xz(lzma_strips[4], check=lzma.CHECK_CRC32, filters=[
+        {'id': lzma.FILTER_DELTA, 'dist': 3}, {'id': lzma.FILTER_DELTA, 'dist': 1},
+        {'id': lzma.FILTER_LZMA2, 'preset': 9, 'lc': 0, 'lp': 2, 'pb': 0}]),
+    xz(lzma_strips[5]),
+]
+with tifffile.TiffWriter(path('lzma_variants.tif')) as tw:
+    tw.write(iter(lzma_streams), shape=lzma_gray.shape, dtype=np.uint8, compression=34925, rowsperstrip=50)
+save_reference('lzma_variants.tif', lzma_gray)
 
 # An Aperio slide: the baseline image, a thumbnail, a reduced level, a label and a macro image.
 # Levels are separate images of the main chain, not marked as reduced. (metadata=None: no

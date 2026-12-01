@@ -112,19 +112,24 @@ export function decodeLzw(input: Uint8Array, expected = 0): Uint8Array {
   return pos === out.length ? out : out.slice(0, pos);
 }
 
-interface LzwParameters {
+/** What says how large a decoded tile or strip is. */
+export interface BlockLayout {
   tileWidth: number;
   tileHeight: number;
   planarConfiguration: number;
   bitsPerSample: number | ArrayLike<number>;
 }
 
+/** The decoded size of a whole tile or strip, in bytes (a last strip may hold fewer rows). */
+export function blockBytes(p: BlockLayout): number {
+  const bits = typeof p.bitsPerSample === 'number' ? [p.bitsPerSample] : Array.from(p.bitsPerSample ?? []);
+  const pixelBits = p.planarConfiguration === 2 ? (bits[0] ?? 8) : bits.reduce((sum, b) => sum + b, 0) || 8;
+  return Math.ceil((p.tileWidth * pixelBits) / 8) * p.tileHeight;
+}
+
 export class LzwDecoder extends BaseDecoder {
   decodeBlock(buffer: ArrayBufferLike): ArrayBufferLike {
-    const p = this.parameters as unknown as LzwParameters;
-    const bits = typeof p.bitsPerSample === 'number' ? [p.bitsPerSample] : Array.from(p.bitsPerSample ?? []);
-    const pixelBits = p.planarConfiguration === 2 ? (bits[0] ?? 8) : bits.reduce((sum, b) => sum + b, 0) || 8;
-    const expected = Math.ceil((p.tileWidth * pixelBits) / 8) * p.tileHeight;
+    const expected = blockBytes(this.parameters as unknown as BlockLayout);
     return decodeLzw(new Uint8Array(buffer), Number.isFinite(expected) ? expected : 0).buffer;
   }
 }

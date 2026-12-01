@@ -24,6 +24,7 @@ import { DeflateDecoder } from './deflate';
 import { canDecodeJpegScaled, JpegDecoder, usesNativeJpeg } from './jpeg';
 import { Jpeg2000Decoder } from './jpeg2000';
 import { describeUnsupportedJpegXl, JPEGXL_COMPRESSIONS, JpegXlDecoder } from './jpegxl';
+import { LzmaDecoder } from './lzma';
 import { LzwDecoder } from './lzw';
 import type { MessageSource } from './messageSource';
 
@@ -99,7 +100,7 @@ const COMPRESSION_NAMES: Record<number, string> = {
 /** JPEG 2000 in its TIFF variants (decoded with OpenJPEG, see jpeg2000.ts). */
 const JPEG2000_COMPRESSIONS = new Set([33003, 33004, 33005, 34712]);
 const SUPPORTED_COMPRESSIONS = new Set([
-  1, 2, 3, 4, 5, 7, 8, 32946, 32773, 34887, 50000, 50001, ...JPEG2000_COMPRESSIONS, ...JPEGXL_COMPRESSIONS,
+  1, 2, 3, 4, 5, 7, 8, 32946, 32773, 34887, 34925, 50000, 50001, ...JPEG2000_COMPRESSIONS, ...JPEGXL_COMPRESSIONS,
 ]);
 
 const PHOTOMETRIC_NAMES: Record<number, string> = {
@@ -281,27 +282,33 @@ export function registerDecoders(): void {
   // Deflate: natively, as a rule (see deflate.ts).
   addDecoder([8, 32946], async () => DeflateDecoder as never, undefined, false);
 
-  // LZW: geotiff.js' decoder fails on streams that fill the code table (see lzw.ts).
-  addDecoder(
-    5,
-    async () => LzwDecoder as never,
-    async (fd) => {
-      const value = async (id: number) => (fd.hasTag(id) ? fd.loadValue(id) : undefined);
-      const tiled = fd.hasTag(Tag.TileWidth);
-      const imageLength = Number(await value(Tag.ImageLength));
-      return {
-        tileWidth: Number(await value(tiled ? Tag.TileWidth : Tag.ImageWidth)),
-        // RowsPerStrip may be 2^32 - 1 ("all of them").
-        tileHeight: tiled
-          ? Number(await value(Tag.TileLength))
-          : Math.min(Number((await value(Tag.RowsPerStrip)) ?? imageLength), imageLength),
-        planarConfiguration: Number((await value(Tag.PlanarConfiguration)) ?? 1),
-        bitsPerSample: toArray(await value(Tag.BitsPerSample)),
-        predictor: Number((await value(Tag.Predictor)) ?? 1),
-      } as never;
-    },
-    false,
-  );
+  // LZW (geotiff.js' decoder fails on streams that fill the code table, see lzw.ts)
+  // and LZMA (see lzma.ts): decoders told the size of a whole block.
+  for (const [compression, decoder] of [
+    [5, LzwDecoder],
+    [34925, LzmaDecoder],
+  ] as const) {
+    addDecoder(
+      compression,
+      async () => decoder as never,
+      async (fd) => {
+        const value = async (id: number) => (fd.hasTag(id) ? fd.loadValue(id) : undefined);
+        const tiled = fd.hasTag(Tag.TileWidth);
+        const imageLength = Number(await value(Tag.ImageLength));
+        return {
+          tileWidth: Number(await value(tiled ? Tag.TileWidth : Tag.ImageWidth)),
+          // RowsPerStrip may be 2^32 - 1 ("all of them").
+          tileHeight: tiled
+            ? Number(await value(Tag.TileLength))
+            : Math.min(Number((await value(Tag.RowsPerStrip)) ?? imageLength), imageLength),
+          planarConfiguration: Number((await value(Tag.PlanarConfiguration)) ?? 1),
+          bitsPerSample: toArray(await value(Tag.BitsPerSample)),
+          predictor: Number((await value(Tag.Predictor)) ?? 1),
+        } as never;
+      },
+      false,
+    );
+  }
 
   addDecoder(
     7,

@@ -184,6 +184,10 @@ for (const [name, expected, tolerance = 0] of [
   ['jpegxl_gray8_strips.tif', [255]],
   ['jpegxl_gray16.tif', (x, y) => [y * 12 + 3000]],
   ['jpegxl_planar16.tif', [65535, 1, 2]],
+  // LZMA: decoded by the extension, on the decoder threads.
+  ['lzma_rgb.tif', [255, 0, 0]],
+  ['lzma_libtiff16.tif', (x, y) => [y * 12 + 3000]],
+  ['lzma_gray16_pred.tif', (x, y) => [y * 12 + 3000]],
 ]) {
   await test(name, async () => {
     await open(name);
