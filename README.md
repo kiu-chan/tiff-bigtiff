@@ -22,7 +22,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 - **Bands**: show any band of a multi-band image (satellite imagery, fluorescence channels…) on its own, or three bands as an RGB composite.
 - **Colour maps** for single-band images: viridis, magma, inferno, plasma, turbo, inverted grey, and red, green, blue, cyan, magenta or yellow.
 - **Pixel readout**: the status bar shows the coordinates and the raw sample values under the cursor. Right-click to copy the value or the coordinates; <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>C</kbd> copies the values.
-- **GeoTIFF**: the map coordinates under the cursor, with latitude and longitude for geographic, UTM and Web Mercator coordinate systems; the coordinate system, pixel size and corner in the info panel.
+- **GeoTIFF**: the map coordinates under the cursor, with their latitude and longitude; the coordinate system, projection, pixel size and corner in the info panel. Latitude and longitude are known for geographic coordinates and for the common projections (Transverse Mercator and UTM, Lambert Conformal Conic, Albers, Lambert Azimuthal Equal Area, Polar and Oblique Stereographic, Mercator, Hotine Oblique Mercator), whether the file gives its coordinate system as an EPSG code (5,500 of them are known) or by its parameters. They are given on WGS 84, converted from the file's datum where a conversion is known (e.g. VN-2000, OSGB36, DHDN); otherwise on the file's own datum, which the status bar names.
 - **GDAL metadata** (tag 42112): band names show in the **Bands** menu, the readout and the info panel; values that GDAL scales (scale and offset, e.g. elevations stored in centimetres) show as what they measure, in their unit, in the readout, the histogram's statistics and range, and copied values; the metadata's other items are in the info panel.
 - **Export View as PNG**: the area in view, at the detail shown, with transparency, and a world file (`.pgw`) when the image is georeferenced.
 - **Info panel**: format, byte order, dimensions, bit depth, compression, tiling, pyramid levels, georeferencing, and tags (description, software, date, XMP, GDAL metadata, resolution, …).
@@ -69,7 +69,7 @@ This viewer is registered as the default editor for TIFF files. To open a file w
 - Whole-slide formats whose levels are separate images without a mark (other than Aperio SVS), such as Hamamatsu NDPI, show each level as a page.
 - A sharp whole-image view of a huge image without pyramid levels needs every tile of the file, so zoomed all the way out it sharpens over a while (about 2 minutes for a 52-gigapixel, 9 GB slide); a rough overview is shown meanwhile. Zooming in only reads the area in view.
 - In VS Code for the Web, files are read whole (it cannot read part of a file), so files larger than the browser's memory do not open there.
-- Latitude and longitude are shown for geographic coordinates, Web Mercator, and UTM on WGS 84, NAD83, ETRS89 and GDA; other projections show map coordinates only.
+- Latitude and longitude are not shown for the rarer projections (e.g. Krovak, Cassini-Soldner, Polyconic, Equal Earth): their map coordinates are. Conversions to WGS 84 use one Helmert transformation for the area of the coordinate system, as PROJ chooses it when it has no grids: within a few metres, but not the centimetres of a grid-based conversion (NADCON, OSTN15, NTv2), and none is made for datums such as NAD27 that need a grid.
 
 ## Development
 
@@ -99,6 +99,8 @@ Set the version in `package.json` and write its section in `CHANGELOG.md`, then 
 - `src/webview/tiff.ts`: page/pyramid discovery, chunked region reading with box-filter or nearest-neighbour downsampling, statistics, colour conversion, and georeferencing.
 - `src/webview/pool.ts`: decoder threads: workers that the worker starts from its own script, which decode compressed tiles on other cores (the bands of a tile together, where bands are stored in separate planes), and sum them for the region being read, while it reads the file and adds up the sums.
 - `src/shared/display.ts`, `colormaps.ts`, `geo.ts`: what a page looks like with a choice of bands, contrast and colour map; colour maps; map coordinates.
+- `src/shared/projections.ts`: map projections back to latitude and longitude (the formulas of IOGP's Guidance Note 7-2), and Helmert transformations to WGS 84.
+- `src/webview/crs.ts`: the coordinate system of a GeoTIFF, from its GeoKeys or its EPSG code, looked up in `epsg-data.ts`. That table is written by `scripts/epsg_table.py` from the EPSG dataset in PROJ (`pip install pyproj`).
 - `src/shared/xml.ts`: a lenient XML and HTML parser for text tags, which runs in the worker as in the page; HTML made into text, XML indented.
 - `src/webview/metadata.ts`: the metadata viewer: text tags as a tree that folds (XML) or as text (HTML, plain text), searched.
 - `src/webview/ccitt.ts`: CCITT T.4 / T.6 fax decoder.
@@ -107,4 +109,4 @@ Set the version in `package.json` and write its section in `CHANGELOG.md`, then 
 
 ## License
 
-[MIT](LICENSE). Bundles [geotiff.js](https://github.com/geotiffjs/geotiff.js) (MIT) and [OpenJPEG](https://github.com/uclouvain/openjpeg) (BSD 2-clause, built for WebAssembly by [Cornerstone](https://github.com/cornerstonejs/codecs), MIT). The viridis, magma, inferno and plasma colour maps are by Nathaniel J. Smith, Stéfan van der Walt and Eric Firing (CC0); turbo is by Anton Mikhailov, © Google LLC (Apache License 2.0), in the approximation of [d3-scale-chromatic](https://github.com/d3/d3-scale-chromatic). The licenses of all bundled code are in [ThirdPartyNotices.txt](ThirdPartyNotices.txt).
+[MIT](LICENSE). Bundles [geotiff.js](https://github.com/geotiffjs/geotiff.js) (MIT) and [OpenJPEG](https://github.com/uclouvain/openjpeg) (BSD 2-clause, built for WebAssembly by [Cornerstone](https://github.com/cornerstonejs/codecs), MIT). The viridis, magma, inferno and plasma colour maps are by Nathaniel J. Smith, Stéfan van der Walt and Eric Firing (CC0); turbo is by Anton Mikhailov, © Google LLC (Apache License 2.0), in the approximation of [d3-scale-chromatic](https://github.com/d3/d3-scale-chromatic). The parameters of coordinate reference systems come from the [EPSG Geodetic Parameter Dataset](https://epsg.org), owned by IOGP. The licenses of all bundled code, and the terms of that data, are in [ThirdPartyNotices.txt](ThirdPartyNotices.txt).

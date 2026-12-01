@@ -8,6 +8,7 @@
  * webview relays the request to the extension host, which reads the file.
  */
 import type { ColormapName } from './colormaps';
+import type { Projection } from './projections';
 import type { TextKind } from './xml';
 
 export interface ByteRange {
@@ -105,11 +106,32 @@ export interface LevelInfo {
 /** How the samples of a page make colours. */
 export type ColorModel = 'gray' | 'rgb' | 'palette' | 'cmyk' | 'ycbcr' | 'lab';
 
-/** How map coordinates convert to latitude and longitude, when they can without a projection library. */
+/** A geodetic datum: its ellipsoid and prime meridian, and how it converts to WGS 84. */
+export interface Datum {
+  /** Its name, e.g. "VN-2000". */
+  name: string;
+  /** Semi-major axis (metres) and flattening of its ellipsoid (0 for a sphere). */
+  a: number;
+  f: number;
+  /** Longitude of its prime meridian, degrees east of Greenwich. */
+  pm: number;
+  /**
+   * Helmert transformation to WGS 84 (3 or 7 values: metres, arc-seconds, ppm;
+   * position vector convention); [] when the datum is WGS 84 or within a few metres
+   * of it, null when no conversion is known.
+   */
+  toWgs84: number[] | null;
+  /** Accuracy of that transformation in metres, when known. */
+  accuracy?: number;
+}
+
+/** How map coordinates convert to latitude and longitude, when they can. */
 export type LatLonConversion =
-  | { kind: 'geographic' }
-  | { kind: 'utm'; zone: number; south: boolean }
-  | { kind: 'webMercator' };
+  /** Map coordinates are longitude and latitude, in units of `unit` degrees. */
+  | { kind: 'geographic'; unit: number; datum: Datum | null }
+  | { kind: 'webMercator' }
+  /** Projected coordinates, in units of `unit` metres. */
+  | { kind: 'projected'; projection: Projection; unit: number; datum: Datum };
 
 /** Georeferencing of a page (GeoTIFF). */
 export interface GeoInfo {

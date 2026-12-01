@@ -15,7 +15,17 @@ import {
   viewRanges,
   type Scaling,
 } from '../shared/display';
-import { describeLocation, formatLatLon, formatMap, mapToLatLon, pixelToMap } from '../shared/geo';
+import {
+  describeLatLonDatum,
+  describeLocation,
+  describeProjection,
+  formatLatLon,
+  formatMap,
+  latLonDatum,
+  latLonIsMap,
+  mapToLatLon,
+  pixelToMap,
+} from '../shared/geo';
 import {
   AVERAGE_LIMIT,
   type ChannelStats,
@@ -1640,18 +1650,26 @@ function renderInfo(): void {
     const { geo } = page;
     const t = geo.transform;
     const unit = { metre: ' m', foot: ' ft', 'US survey foot': ' US ft', degree: '°', '': '' }[geo.units];
-    geoRows.push(['Coordinate system', [geo.crs, geo.crsName].filter(Boolean).join(', ') || 'Not given']);
+    const userDefined = geo.latLon?.kind === 'projected' ? 'User-defined' : 'Not given';
+    geoRows.push(['Coordinate system', [geo.crs, geo.crsName].filter(Boolean).join(', ') || userDefined]);
     if (t[2] === 0 && t[4] === 0) {
       geoRows.push(['Pixel size', `${formatNumber(t[1])} × ${formatNumber(Math.abs(t[5]))}${unit}`]);
     } else {
       geoRows.push(['Pixel size', 'Rotated or sheared grid']);
     }
     geoRows.push(['Top left corner', formatMap(geo, [t[0], t[3]])]);
+    const projection = describeProjection(geo.latLon);
+    if (projection) geoRows.push(['Projection', projection]);
     const centre = pixelToMap(geo, page.width / 2, page.height / 2);
     const latLon = mapToLatLon(geo.latLon, centre[0], centre[1]);
-    if (latLon && geo.latLon?.kind !== 'geographic') {
-      geoRows.push(['Centre', formatLatLon(latLon)]);
+    if (latLon && !latLonIsMap(geo.latLon)) {
+      const datum = latLonDatum(geo.latLon);
+      geoRows.push(['Centre', `${formatLatLon(latLon)}${datum ? ` (${datum})` : ''}`]);
     }
+    geoRows.push([
+      'Latitude, longitude',
+      latLon ? describeLatLonDatum(geo.latLon) || 'WGS 84 (assumed)' : 'Not known: the file does not give its coordinate system, or it is not supported',
+    ]);
   }
   // GDAL's metadata: how each band's values scale, their unit and other items; then the image's items.
   const gdalRows: [string, string][] = [];

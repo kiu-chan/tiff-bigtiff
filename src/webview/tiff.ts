@@ -19,6 +19,7 @@ import {
 } from '../shared/protocol';
 import { parseXml, rootElementName, textKind, type XmlElement } from '../shared/xml';
 import { decodeCcitt } from './ccitt';
+import { latLonConversion, type GeoKeys } from './crs';
 import { DeflateDecoder } from './deflate';
 import { canDecodeJpegScaled, JpegDecoder, usesNativeJpeg } from './jpeg';
 import { Jpeg2000Decoder } from './jpeg2000';
@@ -869,13 +870,12 @@ const enum GeoKey {
   GeogAngularUnits = 2054,
   ProjectedCSType = 3072,
   PCSCitation = 3073,
-  Projection = 3074,
   ProjLinearUnits = 3076,
 }
 
 /** The GeoKeyDirectory (tag 34735) as key → value; values stored in other tags are looked up. */
-async function readGeoKeys(image: GeoTIFFImage): Promise<Map<number, number | string>> {
-  const keys = new Map<number, number | string>();
+async function readGeoKeys(image: GeoTIFFImage): Promise<GeoKeys> {
+  const keys: GeoKeys = new Map();
   const directory = toArray(await tagValue(image, Tag.GeoKeyDirectory));
   const count = Math.min(directory[3] ?? 0, Math.floor((directory.length - 4) / 4));
   let doubles: number[] | undefined;
@@ -886,7 +886,8 @@ async function readGeoKeys(image: GeoTIFFImage): Promise<Map<number, number | st
       keys.set(key, offset);
     } else if (location === Tag.GeoDoubleParams) {
       doubles ??= toArray(await tagValue(image, Tag.GeoDoubleParams));
-      if (offset < doubles.length) keys.set(key, doubles[offset]);
+      // Several values (e.g. the shift to WGS 84) are kept as a list.
+      if (offset < doubles.length) keys.set(key, length > 1 ? doubles.slice(offset, offset + length) : doubles[offset]);
     } else if (location === Tag.GeoAsciiParams) {
       const text = await tagValue(image, Tag.GeoAsciiParams);
       ascii ??= typeof text === 'string' ? text : '';
@@ -898,40 +899,6 @@ async function readGeoKeys(image: GeoTIFFImage): Promise<Map<number, number | st
 }
 
 const UNITS: Record<number, GeoInfo['units']> = { 9001: 'metre', 9002: 'foot', 9003: 'US survey foot', 9102: 'degree' };
-
-/**
- * Projected systems whose map coordinates convert to latitude and longitude
- * here: Web Mercator, and UTM zones on datums within about a metre of WGS 84.
- */
-function latLonConversion(keys: Map<number, number | string>, geographic: boolean): LatLonConversion | null {
-  const num = (key: number) => (typeof keys.get(key) === 'number' ? (keys.get(key) as number) : 0);
-  if (geographic) {
-    const unit = num(GeoKey.GeogAngularUnits);
-    return unit === 0 || unit === 9102 ? { kind: 'geographic' } : null;
-  }
-  const pcs = num(GeoKey.ProjectedCSType);
-  if ([3857, 3785, 900913, 102100, 102113].includes(pcs)) {
-    return { kind: 'webMercator' };
-  }
-  const zones: [number, number, number, boolean][] = [
-    [32601, 32660, 32600, false], // WGS 84 / UTM zone 1N–60N
-    [32701, 32760, 32700, true], //  WGS 84 / UTM zone 1S–60S
-    [26901, 26923, 26900, false], // NAD83 / UTM zone 1N–23N
-    [25828, 25838, 25800, false], // ETRS89 / UTM zone 28N–38N
-    [28348, 28358, 28300, true], //  GDA94 / MGA zone 48–58
-    [7846, 7859, 7800, true], //     GDA2020 / MGA zone 46–59
-  ];
-  for (const [first, last, base, south] of zones) {
-    if (pcs >= first && pcs <= last) return { kind: 'utm', zone: pcs - base, south };
-  }
-  // A user-defined system: UTM on one of those datums.
-  const projection = num(GeoKey.Projection);
-  if (pcs === 32767 && [4326, 4269, 4258, 4283, 7844].includes(num(GeoKey.GeographicType))) {
-    if (projection >= 16001 && projection <= 16060) return { kind: 'utm', zone: projection - 16000, south: false };
-    if (projection >= 16101 && projection <= 16160) return { kind: 'utm', zone: projection - 16100, south: true };
-  }
-  return null;
-}
 
 /** The affine transform from image to map coordinates, and the coordinate system, of a GeoTIFF page. */
 async function readGeo(image: GeoTIFFImage): Promise<GeoInfo | null> {
@@ -951,7 +918,7 @@ async function readGeo(image: GeoTIFFImage): Promise<GeoInfo | null> {
   if (!t.every(Number.isFinite) || t[1] * t[5] - t[2] * t[4] === 0) {
     return null;
   }
-  let keys = new Map<number, number | string>();
+  let keys: GeoKeys = new Map();
   try {
     keys = await readGeoKeys(image);
   } catch {
@@ -972,7 +939,13 @@ async function readGeo(image: GeoTIFFImage): Promise<GeoInfo | null> {
   const epsg = geographic ? code(GeoKey.GeographicType) : code(GeoKey.ProjectedCSType) || (model === undefined ? code(GeoKey.GeographicType) : 0);
   const text = (key: number) => (typeof keys.get(key) === 'string' ? (keys.get(key) as string) : '');
   const unitKey = keys.get(geographic ? GeoKey.GeogAngularUnits : GeoKey.ProjLinearUnits);
-  const latLon = latLonConversion(keys, geographic);
+  let latLon: LatLonConversion | null = null;
+  try {
+    latLon = latLonConversion(keys, geographic);
+  } catch {
+    // Keys that do not make a usable system: map coordinates only.
+  }
+  const unit = latLon?.kind === 'projected' ? latLon.unit : latLon?.kind === 'webMercator' ? 1 : undefined;
   return {
     transform: t,
     crs: epsg ? `EPSG:${epsg}` : '',
@@ -982,9 +955,13 @@ async function readGeo(image: GeoTIFFImage): Promise<GeoInfo | null> {
         ? (UNITS[unitKey] ?? '')
         : geographic
           ? 'degree'
-          : latLon // UTM and Web Mercator are in metres
+          : unit === 1
             ? 'metre'
-            : '',
+            : unit === 0.3048
+              ? 'foot'
+              : unit === 1200 / 3937 || unit === 0.30480060960121924
+                ? 'US survey foot'
+                : '',
     latLon,
   };
 }

@@ -28,6 +28,8 @@ await esbuild.build({
       `export { MessageSource } from './src/webview/messageSource.ts';`,
       `export * from './src/shared/display.ts';`,
       `export * from './src/shared/geo.ts';`,
+      `export * from './src/shared/projections.ts';`,
+      `export { epsgProjected, latLonConversion } from './src/webview/crs.ts';`,
       `export * from './src/shared/colormaps.ts';`,
       `export * from './src/shared/xml.ts';`,
       `export { setJpeg2000Wasm, readJpeg2000Header, Jpeg2000Decoder } from './src/webview/jpeg2000.ts';`,
@@ -912,15 +914,144 @@ function latLonToUtm(lat, lon, zone) {
   return [x + 500000, lat < 0 ? y + 10000000 : y];
 }
 
+/** UTM zone as a Transverse Mercator projection. */
+const utm = (zone, south) => ({ method: 'tm', lat0: 0, lon0: zone * 6 - 183, k0: 0.9996, fe: 500000, fn: south ? 10000000 : 0 });
+
 await test('UTM to latitude and longitude', () => {
   // The CN Tower, as Wikipedia's article on UTM gives it.
-  const [lat, lon] = lib.utmToLatLon(630084, 4833438, 17, false);
+  const [lat, lon] = lib.inverseProject(utm(17, false), lib.WGS84, 630084, 4833438);
   assert.ok(Math.abs(lat - 43.642567) < 2e-5 && Math.abs(lon + 79.387139) < 2e-5, `${lat}, ${lon}`);
   for (const [la, lo, zone] of [[21.0285, 105.8048, 48], [-33.8568, 151.2153, 56], [64.1, -21.9, 27], [-0.5, 32.2, 36], [45, 3.5, 31]]) {
     const [e, n] = latLonToUtm(la, lo, zone);
-    const [la2, lo2] = lib.utmToLatLon(e, n, zone, la < 0);
+    const [la2, lo2] = lib.inverseProject(utm(zone, la < 0), lib.WGS84, e, n);
     assert.ok(Math.abs(la2 - la) < 1e-6 && Math.abs(lo2 - lo) < 1e-6, `(${la}, ${lo}) -> (${e}, ${n}) -> (${la2}, ${lo2})`);
   }
+});
+
+/**
+ * Projected coordinates of EPSG systems, with the latitude and longitude PROJ 9.3
+ * gives for them: on the system's own datum (longitude from Greenwich), then on
+ * WGS 84 with the Helmert transformation in the table (the same as own when none).
+ */
+const EPSG_POINTS = [
+  [2154, 652469.0227, 6862035.2594, 48.8566, 2.3522, 48.8566, 2.3522], // RGF93 v1 / Lambert-93 (LCC 2SP)
+  [27700, 530269.9024, 179640.7174, 51.500188764, -0.122993435, 51.500699995, -0.124599987], // OSGB36 / British National Grid (TM)
+  [5070, -762409.0478, 1893843.5996, 39.7392, -104.9903, 39.7392, -104.9903], // NAD83 / Conus Albers
+  [3035, 4552036.4502, 3273268.2736, 52.52, 13.405, 52.52, 13.405], // ETRS89-extended / LAEA Europe
+  [3031, 305467.1627, -1289201.5377, -77.85, 166.67, -77.85, 166.67], // WGS 84 / Antarctic Polar Stereographic (variant B)
+  [5041, 2392767.6881, 1607232.3119, 85.0, 45.0, 85.0, 45.0], // WGS 84 / UPS North (E,N) (Polar Stereographic variant A)
+  [3413, 142401.9812, -1627662.0927, 75.0, -40.0, 75.0, -40.0], // WGS 84 / NSIDC Sea Ice Polar Stereographic North
+  [28992, 121290.5144, 487362.2766, 52.374112963, 4.892561384, 52.373100004, 4.892200001], // Amersfoort / RD New (Oblique Stereographic)
+  [2056, 2600667.4753, 1199657.3164, 46.949322353, 7.448352213, 46.94800001, 7.447400007], // CH1903+ / LV95 (Hotine variant B)
+  [3375, 410073.0009, 347389.5846, 3.139, 101.6869, 3.139, 101.6869], // GDM2000 / Peninsula RSO (Hotine variant A)
+  [3078, 579337.5068, 439202.5849, 44.5, -85.0, 44.5, -85.0], // NAD83 / Michigan Oblique Mercator (Hotine variant A)
+  [3395, 11869963.9074, 1204033.5066, 10.8231, 106.6297, 10.8231, 106.6297], // WGS 84 / World Mercator (variant A)
+  [3388, 92.2652, 3819896.1969, 41.999985099, 51.001113612, 41.999988215, 50.999944988], // Pulkovo 1942 / Caspian Sea Mercator (variant B)
+  [2046, -146865.3745, 3154770.9514, -28.5, 16.5, -28.5, 16.5], // Hartebeesthoek94 / Lo15 (TM south orientated)
+  [2163, 0.0, -555797.9721, 40.0, -100.0, 40.0, -100.0], // US National Atlas Equal Area (LAEA on a sphere)
+  [3973, 555269.8629, -961755.6145, 80.0, 30.0, 80.0, 30.0], // WGS 84 / NSIDC EASE-Grid North (spherical LAEA on an ellipsoid)
+  [3405, 588565.3638, 2325647.3383, 21.029485989, 105.852317347, 21.028499996, 105.854200007], // VN-2000 / UTM zone 48N
+  [26715, 479123.1082, 4980547.8219, 44.980020152, -93.264783933, 44.980020152, -93.264783933], // NAD27 / UTM zone 15N
+  [27572, 794390.2834, 2087943.3904, 45.764023574, 4.836286471, 45.764, 4.835700007], // NTF (Paris) / Lambert zone II (Paris meridian)
+  [2232, 3143339.8066, 1694535.4597, 39.7392, -104.9903, 39.7392, -104.9903], // NAD83 / Colorado Central (ftUS)
+  [31467, 3477334.8112, 5552790.7531, 50.11206073, 8.683093804, 50.110900005, 8.682100002], // DHDN / 3-degree Gauss-Kruger zone 3
+  [2193, 1748735.5531, 5427916.4789, -41.2865, 174.7762, -41.2865, 174.7762], // NZGD2000 / NZTM2000
+];
+
+/** Whether two latitude and longitude pairs are within tol degrees. */
+function assertLatLon(actual, lat, lon, tol, what) {
+  assert.ok(actual && Math.abs(actual[0] - lat) < tol && Math.abs(actual[1] - lon) < tol, `${what}: ${actual} vs ${lat}, ${lon}`);
+}
+
+await test('EPSG systems: latitude and longitude as PROJ gives them', () => {
+  for (const [code, x, y, lat, lon, wlat, wlon] of EPSG_POINTS) {
+    const system = lib.epsgProjected(code);
+    assert.ok(system, `EPSG:${code}`);
+    // Within a millimetre on the system's own datum…
+    const own = lib.inverseProject(system.projection, system.datum, x * system.unit, y * system.unit);
+    assertLatLon([own[0], own[1] + system.datum.pm], lat, lon, 1e-8, `EPSG:${code} own`);
+    // …and on WGS 84.
+    assertLatLon(lib.mapToLatLon({ kind: 'projected', ...system }, x, y), wlat, wlon, 1e-8, `EPSG:${code} WGS 84`);
+  }
+  assert.equal(lib.epsgProjected(5514), null); // Krovak: not computed
+  assert.equal(lib.epsgProjected(1), null);
+});
+
+await test('datums: WGS 84, converted to it, or given as they are', () => {
+  const conversion = (code) => ({ kind: 'projected', ...lib.epsgProjected(code) });
+  assert.equal(lib.describeLatLonDatum(conversion(3395)), 'WGS 84');
+  assert.equal(lib.describeLatLonDatum(conversion(2154)), 'WGS 84 (RGF93 v1 is taken as WGS 84: they differ by a few metres at most)');
+  assert.equal(lib.describeLatLonDatum(conversion(3405)), 'WGS 84, converted from VN-2000 (Helmert transformation, accurate to about 1 m)');
+  assert.equal(lib.describeLatLonDatum(conversion(26715)), 'NAD27 (no conversion to WGS 84 is known)');
+  assert.equal(lib.latLonDatum(conversion(3405)), '');
+  assert.equal(lib.latLonDatum(conversion(26715)), 'NAD27');
+  assert.equal(lib.describeProjection(conversion(2056)), 'Hotine Oblique Mercator');
+  assert.equal(lib.describeProjection(conversion(2154)), 'Lambert Conformal Conic (two standard parallels)');
+});
+
+/** GeoKeys as readGeoKeys gives them. */
+const geoKeys = (entries) => new Map(Object.entries(entries).map(([key, value]) => [Number(key), value]));
+
+await test('user-defined systems: the GeoKeys of each projection', () => {
+  const point = (code) => EPSG_POINTS.find((p) => p[0] === code);
+  const cases = [
+    // Lambert-93 with its false origin (ProjFalseOrigin*), as GDAL writes LCC 2SP.
+    [2154, { 3075: 8, 3078: 49, 3079: 44, 3085: 46.5, 3084: 3, 3086: 700000, 3087: 6600000, 2048: 4171 }],
+    // Conus Albers with natural origin keys, as GDAL writes Albers, in US survey feet.
+    [5070, { 3075: 11, 3078: 29.5, 3079: 45.5, 3081: 23, 3080: -96, 3082: 0, 3083: 0, 3076: 9003, 2048: 4269 }, 1200 / 3937],
+    // Polar Stereographic variant B: GDAL gives the standard parallel as the latitude of origin.
+    [3031, { 3075: 15, 3081: -71, 3095: 0, 3092: 1, 3082: 0, 3083: 0, 2048: 4326 }],
+    // UPS North: variant A, at the pole with a scale.
+    [5041, { 3075: 15, 3081: 90, 3095: 0, 3092: 0.994, 3082: 2000000, 3083: 2000000, 2048: 4326 }],
+    [28992, { 3075: 16, 3081: 52.156160556, 3080: 5.387638889, 3092: 0.9999079, 3082: 155000, 3083: 463000, 2048: 4289 }],
+    // Hotine variant B (libgeotiff's code 9815), with the rectified grid angle.
+    [2056, { 3075: 9815, 3089: 46.952405556, 3088: 7.439583333, 3094: 90, 3096: 90, 3093: 1, 3082: 2600000, 3083: 1200000, 2048: 4150 }],
+    // Hotine variant A (code 3); the rectified grid angle defaults to the azimuth.
+    [3078, { 3075: 3, 3089: 45.30916666666666, 3088: -86, 3094: 337.25556, 3093: 0.9996, 3082: 2546731.496, 3083: -4354009.816, 2048: 4269 }],
+    [3035, { 3075: 10, 3089: 52, 3088: 10, 3082: 4321000, 3083: 3210000, 2048: 4258 }],
+    [3388, { 3075: 7, 3078: 42, 3080: 51, 3082: 0, 3083: 0, 2048: 4284 }],
+    // Lambert Conformal Conic 1SP in grads, on the Paris meridian.
+    [27572, { 3075: 9, 3081: 52, 3080: 0, 3092: 0.99987742, 3082: 600000, 3083: 2200000, 2048: 4807, 2054: 9105 }],
+    // A UTM zone by its EPSG code (ProjectionGeoKey).
+    [3405, { 3072: 32767, 3074: 16048, 2048: 4756 }],
+    // Transverse Mercator south orientated.
+    [2046, { 3075: 27, 3081: 0, 3080: 15, 3092: 1, 3082: 0, 3083: 0, 2048: 4148 }],
+  ];
+  for (const [code, entries, footFactor] of cases) {
+    const [, x, y, lat, lon] = point(code);
+    const conversion = lib.latLonConversion(geoKeys(entries), false);
+    assert.equal(conversion?.kind, 'projected', `like EPSG:${code}`);
+    const unit = footFactor ?? 1;
+    assert.equal(conversion.unit, unit);
+    const own = lib.inverseProject(conversion.projection, conversion.datum, x, y);
+    assertLatLon([own[0], own[1] + conversion.datum.pm], lat, lon, 1e-8, `like EPSG:${code}`);
+  }
+  // Unknown projections, and units, give no latitude and longitude.
+  assert.equal(lib.latLonConversion(geoKeys({ 3075: 23, 2048: 4326 }), false), null);
+  assert.equal(lib.latLonConversion(geoKeys({ 3075: 1, 3076: 9999, 2048: 4326 }), false), null);
+  assert.equal(lib.latLonConversion(geoKeys({ 3075: 1 }), false), null);
+});
+
+await test('user-defined datums: by parts, and with their own shift to WGS 84', () => {
+  const [, x, y, , , wlat, wlon] = EPSG_POINTS.find((p) => p[0] === 3405);
+  // VN-2000 / UTM zone 48N with a user-defined datum: the WGS 84 ellipsoid and the shift (GeogTOWGS84GeoKey).
+  const toWgs84 = [-191.90441429, -39.30318279, -111.45032835, 0.00928836, -0.01975479, 0.00427372, 0.252906278];
+  const keys = geoKeys({ 3075: 1, 3081: 0, 3080: 105, 3092: 0.9996, 3082: 500000, 3083: 0, 2048: 32767, 2049: 'GCS Name = VN-2000|', 2056: 7030, 2062: toWgs84 });
+  const conversion = lib.latLonConversion(keys, false);
+  assert.equal(conversion.datum.name, 'VN-2000');
+  assertLatLon(lib.mapToLatLon(conversion, x, y), wlat, wlon, 1e-8, 'shift in the file');
+  assert.equal(lib.describeLatLonDatum(conversion), 'WGS 84, converted from VN-2000 (Helmert transformation)');
+  // An ellipsoid by its axes; no shift known.
+  const byAxes = lib.latLonConversion(geoKeys({ 3075: 1, 3080: 105, 3092: 0.9996, 3082: 500000, 2048: 32767, 2057: 6378137, 2059: 298.257223563 }), false);
+  assert.equal(byAxes.datum.f, 1 / 298.257223563);
+  assert.equal(lib.latLonDatum(byAxes), 'a user-defined datum');
+  // A datum by its code.
+  assert.equal(lib.latLonConversion(geoKeys({ 3075: 1, 3080: 105, 3092: 0.9996, 3082: 500000, 2048: 32767, 2050: 6756 }), false).datum.name, 'VN-2000');
+  // Geographic coordinates on VN-2000: shown converted, with the datum of the file's own.
+  const geographic = lib.latLonConversion(geoKeys({ 2048: 4756 }), true);
+  assert.equal(geographic.datum.name, 'VN-2000');
+  assert.equal(lib.latLonIsMap(geographic), false);
+  assert.equal(lib.latLonIsMap(lib.latLonConversion(geoKeys({ 2048: 4326 }), true)), true);
 });
 
 await test('geo_utm.tif: map coordinates in metres, and latitude and longitude', () =>
@@ -930,7 +1061,8 @@ await test('geo_utm.tif: map coordinates in metres, and latitude and longitude',
     assert.equal(geo.crs, 'EPSG:32617');
     assert.equal(geo.crsName, 'WGS 84 / UTM zone 17N');
     assert.equal(geo.units, 'metre');
-    assert.deepEqual(geo.latLon, { kind: 'utm', zone: 17, south: false });
+    assert.deepEqual(geo.latLon.projection, utm(17, false));
+    assert.equal(geo.latLon.datum.name, 'WGS 84');
     // The centre of pixel (8, 56) is at (630085, 4833435).
     assert.equal(lib.describeLocation(geo, 8, 56), '630085, 4833435 m · 43.642535° N, 79.387131° W');
   }),
@@ -941,7 +1073,9 @@ await test('geo_wgs84_point.tif: longitude and latitude of pixel centres (PixelI
     const { geo } = tiff.pages[0].info;
     assert.equal(geo.crs, 'EPSG:4326');
     assert.equal(geo.units, 'degree');
-    assert.deepEqual(geo.latLon, { kind: 'geographic' });
+    assert.equal(geo.latLon.kind, 'geographic');
+    assert.equal(geo.latLon.unit, 1);
+    assert.deepEqual(geo.latLon.datum.toWgs84, []);
     assert.equal(lib.describeLocation(geo, 0, 0), '21.000000° N, 105.000000° E');
     assert.equal(lib.describeLocation(geo, 10, 20), '20.800000° N, 105.100000° E');
   }),
@@ -956,6 +1090,37 @@ await test('geo_rotated_mercator.tif: a rotated grid in Web Mercator', () =>
     assert.deepEqual(lib.mapToLatLon(geo.latLon, 20037508.342789244, 0).map((v) => Math.round(v * 1e6) / 1e6), [0, 180]);
     const [lat, lon] = lib.mapToLatLon(geo.latLon, ...lib.pixelToMap(geo, 0, 0));
     assert.ok(Math.abs(lon - 104.97712) < 1e-5 && Math.abs(lat - 20.99263) < 1e-5, `${lat}, ${lon}`);
+  }),
+);
+
+await test('geo_lambert93.tif: a system given by its EPSG code only', () =>
+  withFixture('geo_lambert93.tif', async (tiff) => {
+    const { geo } = tiff.pages[0].info;
+    assert.equal(geo.crs, 'EPSG:2154');
+    assert.equal(geo.units, 'metre');
+    // PROJ: (652085, 6861935) is at 48.8556699° N, 2.3469777° E.
+    assert.equal(lib.describeLocation(geo, 8, 56), '652085, 6861935 m · 48.855670° N, 2.346978° E');
+  }),
+);
+
+await test('geo_vn2000_tm3.tif: a user-defined Transverse Mercator on VN-2000, converted to WGS 84', () =>
+  withFixture('geo_vn2000_tm3.tif', async (tiff) => {
+    const { geo } = tiff.pages[0].info;
+    assert.equal(geo.crs, '');
+    assert.deepEqual(geo.latLon.projection, { method: 'tm', lat0: 0, lon0: 105.75, k0: 0.9999, fe: 500000, fn: 0 });
+    // PROJ: on VN-2000 (603085, 1191435) is at 10.7733522° N, 106.6925873° E; on WGS 84
+    // (VN-2000 to WGS 84 (2)), 10.7723338° N, 106.6943735° E: some 200 m away.
+    assert.equal(lib.describeLocation(geo, 8, 56), '603085, 1191435 m · 10.772334° N, 106.694373° E');
+  }),
+);
+
+await test('geo_nad27_utm.tif: latitude and longitude on NAD27, which has no conversion to WGS 84 here', () =>
+  withFixture('geo_nad27_utm.tif', async (tiff) => {
+    const { geo } = tiff.pages[0].info;
+    assert.equal(geo.crs, 'EPSG:26715');
+    assert.equal(geo.units, 'metre');
+    // PROJ: (479085, 4980435) is at 44.9790034° N, 93.2652626° W on NAD27.
+    assert.equal(lib.describeLocation(geo, 8, 56), '479085, 4980435 m · 44.979003° N, 93.265263° W (NAD27)');
   }),
 );
 

@@ -606,6 +606,21 @@ Turbo: Copyright 2019 Google LLC, by Anton Mikhailov. Licensed under the Apache 
 
 ------------------------------------------------------------------------------
 
+EPSG Geodetic Parameter Dataset
+https://epsg.org
+
+The viewer converts map coordinates to latitude and longitude with parameters of
+coordinate reference systems, ellipsoids, prime meridians and transformations to
+WGS 84 from the EPSG Geodetic Parameter Dataset, v10.094, as the database of PROJ
+9.3.0 holds it (scripts/epsg_table.py writes them to src/webview/epsg-data.ts).
+The EPSG Dataset is owned by the International Association of Oil & Gas Producers
+(IOGP), which publishes it at no charge, and is used under its terms of use:
+https://epsg.org/terms-of-use.html. Values are converted, with numerical
+equivalence, to decimal degrees, to the units of the coordinates, and to the
+position vector convention for rotations.
+
+------------------------------------------------------------------------------
+
 Apache-2.0
 
 Apache License

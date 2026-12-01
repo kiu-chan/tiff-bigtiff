@@ -536,6 +536,28 @@ await test('map coordinates in the status bar and the info panel', async () => {
   assertNoLogs();
 });
 
+await test('latitude and longitude in other projections, converted to WGS 84 or on their own datum', async () => {
+  await open('geo_vn2000_tm3.tif');
+  await stable();
+  const [x, y] = position((await readout()).pos);
+  const geo = await text('statusGeo');
+  assert.ok(geo.startsWith(`${603000 + x * 10 + 5}, ${1192000 - y * 10 - 5} m · `), geo);
+  assert.match(geo, /^\d+, \d+ m · 10\.\d{6}° N, 106\.\d{6}° E$/);
+  const showInfo = () => browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', bubbles: true }))`);
+  await showInfo();
+  const info = await text('info');
+  assert.match(info, /Coordinate systemUser-definedPixel size10 × 10 mTop left corner603000, 1192000ProjectionTransverse MercatorCentre10\.\d{6}° N, 106\.\d{6}° E/);
+  assert.match(info, /Latitude, longitudeWGS 84, converted from VN-2000 \(Helmert transformation, accurate to about 1 m\)/);
+
+  await open('geo_nad27_utm.tif');
+  await stable();
+  await readout();
+  assert.match(await text('statusGeo'), /^\d+, \d+ m · 44\.\d{6}° N, 93\.\d{6}° W \(NAD27\)$/);
+  await showInfo();
+  assert.match(await text('info'), /Centre44\.\d{6}° N, 93\.\d{6}° W \(NAD27\)Latitude, longitudeNAD27 \(no conversion to WGS 84 is known\)/);
+  assertNoLogs();
+});
+
 await test('copy values and coordinates, and export the view', async () => {
   await open('geo_utm.tif');
   await stable();

@@ -329,7 +329,7 @@ tifffile.imwrite(path('rgb16_ranges.tif'), rgb16, photometric='rgb')
 # Georeferencing (GeoTIFF tags: pixel scale, tiepoint, transformation, keys).
 
 
-def geotiff(name, data, keys, ascii=None, scale=None, tiepoint=None, transformation=None):
+def geotiff(name, data, keys, ascii=None, scale=None, tiepoint=None, transformation=None, doubles=None):
     tags = []
     if scale is not None:
         tags.append((33550, 'd', 3, scale, True))
@@ -339,6 +339,8 @@ def geotiff(name, data, keys, ascii=None, scale=None, tiepoint=None, transformat
         tags.append((34264, 'd', 16, transformation, True))
     directory = [1, 1, 0, len(keys)] + [v for key in keys for v in key]
     tags.append((34735, 'H', len(directory), directory, True))
+    if doubles is not None:
+        tags.append((34736, 'd', len(doubles), doubles, True))
     if ascii is not None:
         tags.append((34737, 's', 0, ascii, True))
     tifffile.imwrite(path(name), data, extratags=tags)
@@ -365,6 +367,21 @@ c, s_ = 2 * np.cos(np.pi / 6), 2 * np.sin(np.pi / 6)
 geotiff('geo_rotated_mercator.tif', geo,
         [(1024, 0, 1, 1), (1025, 0, 1, 1), (3072, 0, 1, 3857)],
         transformation=(c, -s_, 0, 11686000, -s_, -c, 0, 2391000, 0, 0, 0, 0, 0, 0, 0, 1))
+# RGF93 v1 / Lambert-93 given by its EPSG code only, as GDAL writes it: Paris.
+geotiff('geo_lambert93.tif', geo,
+        [(1024, 0, 1, 1), (1025, 0, 1, 1), (1026, 34737, 23, 0), (3072, 0, 1, 2154), (3076, 0, 1, 9001)],
+        ascii='RGF93 v1 / Lambert-93|', scale=(10, 10, 0), tiepoint=(0, 0, 0, 652000, 6862500, 0))
+# A user-defined Transverse Mercator (VN-2000 TM-3, central meridian 105°45'): Ho Chi Minh City.
+# Its parameters are in GeoDoubleParams; latitude and longitude convert to WGS 84.
+geotiff('geo_vn2000_tm3.tif', geo,
+        [(1024, 0, 1, 1), (1025, 0, 1, 1), (2048, 0, 1, 4756), (3072, 0, 1, 32767), (3074, 0, 1, 32767),
+         (3075, 0, 1, 1), (3076, 0, 1, 9001), (3080, 34736, 1, 0), (3081, 34736, 1, 1), (3082, 34736, 1, 2),
+         (3083, 34736, 1, 3), (3092, 34736, 1, 4)],
+        doubles=(105.75, 0, 500000, 0, 0.9999), scale=(10, 10, 0), tiepoint=(0, 0, 0, 603000, 1192000, 0))
+# NAD27 / UTM zone 15N: no conversion to WGS 84 is known without grids (Minneapolis).
+geotiff('geo_nad27_utm.tif', geo,
+        [(1024, 0, 1, 1), (1025, 0, 1, 1), (3072, 0, 1, 26715)],
+        scale=(10, 10, 0), tiepoint=(0, 0, 0, 479000, 4981000, 0))
 
 # ---------------------------------------------------------------------------
 # JPEG 2000: lossless codestreams (tifffile writes them with OpenJPEG).

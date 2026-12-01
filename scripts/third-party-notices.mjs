@@ -68,8 +68,31 @@ sections.push(
     '(see Apache-2.0 below); the polynomial approximation of d3-scale-chromatic',
     '(https://github.com/d3/d3-scale-chromatic, ISC License, Copyright 2010-2026 Mike Bostock).',
   ].join('\n'),
+  epsgNotice(),
   ['Apache-2.0', '', readFileSync(join(licenses, 'Apache-2.0.txt'), 'utf8').trim()].join('\n'),
 );
+
+/** The EPSG data of the coordinate systems table (src/webview/epsg-data.ts), with its version as the table gives it. */
+function epsgNotice() {
+  const header = readFileSync(join(root, 'src', 'webview', 'epsg-data.ts'), 'utf8').slice(0, 400);
+  const version = /Dataset (v[\d.]+)/.exec(header)?.[1];
+  const proj = /PROJ ([\d.]+)/.exec(header)?.[1];
+  if (!version || !proj) throw new Error('src/webview/epsg-data.ts does not say its EPSG and PROJ versions');
+  return [
+    'EPSG Geodetic Parameter Dataset',
+    'https://epsg.org',
+    '',
+    'The viewer converts map coordinates to latitude and longitude with parameters of',
+    'coordinate reference systems, ellipsoids, prime meridians and transformations to',
+    `WGS 84 from the EPSG Geodetic Parameter Dataset, ${version}, as the database of PROJ`,
+    `${proj} holds it (scripts/epsg_table.py writes them to src/webview/epsg-data.ts).`,
+    'The EPSG Dataset is owned by the International Association of Oil & Gas Producers',
+    '(IOGP), which publishes it at no charge, and is used under its terms of use:',
+    'https://epsg.org/terms-of-use.html. Values are converted, with numerical',
+    'equivalence, to decimal degrees, to the units of the coordinates, and to the',
+    'position vector convention for rotations.',
+  ].join('\n');
+}
 
 const rule = '-'.repeat(78);
 const text = `TIFF/BigTIFF Viewer includes the following third-party software.\n\n${rule}\n\n${sections.join(`\n\n${rule}\n\n`)}\n`;

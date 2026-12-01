@@ -1,5 +1,6 @@
 /** Map coordinates of GeoTIFF pages: from pixels, to latitude and longitude, as text. */
-import type { GeoInfo, LatLonConversion } from './protocol';
+import { helmertToWgs84, inverseProject, projectionName } from './projections';
+import type { Datum, GeoInfo, LatLonConversion } from './protocol';
 
 /** Map coordinates of an image position (pixels from the top left corner of the image). */
 export function pixelToMap(geo: GeoInfo, x: number, y: number): [number, number] {
@@ -9,56 +10,65 @@ export function pixelToMap(geo: GeoInfo, x: number, y: number): [number, number]
 
 const DEG = 180 / Math.PI;
 
-/** WGS 84 (GRS 80 differs by a tenth of a millimetre at most here). */
+/** Radius of the sphere of Web Mercator (WGS 84's semi-major axis). */
 const A = 6378137;
-const F = 1 / 298.257223563;
 
 /**
- * Latitude and longitude in degrees from UTM coordinates, with the series of
- * Krüger (as in Karney 2011, to third order: well under a millimetre within a zone).
+ * Latitude and longitude in degrees of map coordinates, when the conversion is
+ * known: on WGS 84 when the datum converts to it, otherwise on the datum of the
+ * coordinates (see latLonDatum).
  */
-export function utmToLatLon(easting: number, northing: number, zone: number, south: boolean): [number, number] {
-  const k0 = 0.9996;
-  const n = F / (2 - F);
-  const n2 = n * n;
-  const n3 = n2 * n;
-  const radius = (A / (1 + n)) * (1 + n2 / 4 + (n2 * n2) / 64);
-  const beta = [n / 2 - (2 * n2) / 3 + (37 * n3) / 96, n2 / 48 + n3 / 15, (17 * n3) / 480];
-  const delta = [2 * n - (2 * n2) / 3 - 2 * n3, (7 * n2) / 3 - (8 * n3) / 5, (56 * n3) / 15];
-  const xi = (northing - (south ? 10000000 : 0)) / (k0 * radius);
-  const eta = (easting - 500000) / (k0 * radius);
-  let xi1 = xi;
-  let eta1 = eta;
-  for (let j = 1; j <= 3; j++) {
-    xi1 -= beta[j - 1] * Math.sin(2 * j * xi) * Math.cosh(2 * j * eta);
-    eta1 -= beta[j - 1] * Math.cos(2 * j * xi) * Math.sinh(2 * j * eta);
-  }
-  const chi = Math.asin(Math.sin(xi1) / Math.cosh(eta1));
-  let lat = chi;
-  for (let j = 1; j <= 3; j++) {
-    lat += delta[j - 1] * Math.sin(2 * j * chi);
-  }
-  const lon0 = zone * 6 - 183;
-  return [lat * DEG, lon0 + Math.atan2(Math.sinh(eta1), Math.cos(xi1)) * DEG];
-}
-
-/** Latitude and longitude in degrees of map coordinates, when the conversion is known. */
 export function mapToLatLon(conversion: LatLonConversion | null, x: number, y: number): [number, number] | null {
   let latLon: [number, number];
+  let datum: Datum | null = null;
   switch (conversion?.kind) {
     case 'geographic':
-      latLon = [y, x];
+      datum = conversion.datum;
+      latLon = [y * conversion.unit, x * conversion.unit + (datum?.pm ?? 0)];
       break;
     case 'webMercator':
       latLon = [(2 * Math.atan(Math.exp(y / A)) - Math.PI / 2) * DEG, (x / A) * DEG];
       break;
-    case 'utm':
-      latLon = utmToLatLon(x, y, conversion.zone, conversion.south);
+    case 'projected': {
+      datum = conversion.datum;
+      const [lat, lon] = inverseProject(conversion.projection, datum, x * conversion.unit, y * conversion.unit);
+      latLon = [lat, lon + datum.pm];
       break;
+    }
     default:
       return null;
   }
+  if (datum?.toWgs84?.length && Math.abs(latLon[0]) <= 90) {
+    latLon = helmertToWgs84(latLon, datum, datum.toWgs84);
+  }
   return Math.abs(latLon[0]) <= 90 && Number.isFinite(latLon[1]) ? latLon : null;
+}
+
+/** Whether the map coordinates are the latitude and longitude that mapToLatLon gives (in degrees, from Greenwich, not converted). */
+export function latLonIsMap(conversion: LatLonConversion | null): boolean {
+  return conversion?.kind === 'geographic' && conversion.unit === 1 && !conversion.datum?.pm && !conversion.datum?.toWgs84?.length;
+}
+
+/** The datum of the latitudes and longitudes of mapToLatLon when it is not WGS 84 (nor within a few metres of it), otherwise ''. */
+export function latLonDatum(conversion: LatLonConversion | null): string {
+  const datum = conversion?.kind === 'geographic' || conversion?.kind === 'projected' ? conversion.datum : null;
+  return datum && datum.toWgs84 === null && datum.name !== 'WGS 84' ? datum.name : '';
+}
+
+/** What datum latitude and longitude are given on, and how they were converted, for the info panel; '' when not known. */
+export function describeLatLonDatum(conversion: LatLonConversion | null): string {
+  if (conversion?.kind === 'webMercator') return 'WGS 84';
+  const datum = conversion?.kind === 'geographic' || conversion?.kind === 'projected' ? conversion.datum : null;
+  if (!datum) return '';
+  if (!datum.toWgs84) return `${datum.name} (no conversion to WGS 84 is known)`;
+  if (!datum.toWgs84.length) return datum.name === 'WGS 84' ? 'WGS 84' : `WGS 84 (${datum.name} is taken as WGS 84: they differ by a few metres at most)`;
+  const accuracy = datum.accuracy !== undefined ? `, accurate to about ${datum.accuracy} m` : '';
+  return `WGS 84, converted from ${datum.name} (Helmert transformation${accuracy})`;
+}
+
+/** The projection of the map coordinates, for the info panel; '' for geographic coordinates. */
+export function describeProjection(conversion: LatLonConversion | null): string {
+  return conversion?.kind === 'projected' ? projectionName(conversion.projection) : conversion?.kind === 'webMercator' ? 'Web Mercator' : '';
 }
 
 /** Decimals that show map coordinates to about a tenth of a pixel. */
@@ -83,10 +93,13 @@ export function formatMap(geo: GeoInfo, [x, y]: [number, number]): string {
 /** Status bar text for the centre of pixel (x, y): map coordinates, and latitude and longitude when known. */
 export function describeLocation(geo: GeoInfo, x: number, y: number): string {
   const map = pixelToMap(geo, x + 0.5, y + 0.5);
-  const latLon = mapToLatLon(geo.latLon, map[0], map[1]);
-  if (geo.latLon?.kind === 'geographic' && latLon) {
-    return formatLatLon(latLon);
+  const conversion = geo.latLon;
+  const latLon = mapToLatLon(conversion, map[0], map[1]);
+  const datum = latLon && latLonDatum(conversion);
+  const shown = latLon ? `${formatLatLon(latLon)}${datum ? ` (${datum})` : ''}` : '';
+  if (latLon && latLonIsMap(conversion)) {
+    return shown;
   }
-  const unit = geo.units === 'metre' ? ' m' : geo.units === 'foot' || geo.units === 'US survey foot' ? ' ft' : '';
-  return latLon ? `${formatMap(geo, map)}${unit} · ${formatLatLon(latLon)}` : `${formatMap(geo, map)}${unit}`;
+  const unit = { metre: ' m', foot: ' ft', 'US survey foot': ' ft', degree: '°', '': '' }[geo.units];
+  return latLon ? `${formatMap(geo, map)}${unit} · ${shown}` : `${formatMap(geo, map)}${unit}`;
 }
