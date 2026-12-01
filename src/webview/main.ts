@@ -1,13 +1,19 @@
 import { COLORMAP_LABELS, COLORMAPS, colormapLut, isColormap, type ColormapName } from '../shared/colormaps';
 import {
+  colorSamples,
   effectiveTone,
   fullRange,
   isAdjustable,
   isDataView,
+  isScaled,
+  measured,
+  scalingOf,
   selectableBands,
+  sharedScaling,
   validBands,
   viewModel,
   viewRanges,
+  type Scaling,
 } from '../shared/display';
 import { describeLocation, formatLatLon, formatMap, mapToLatLon, pixelToMap } from '../shared/geo';
 import {
@@ -878,9 +884,10 @@ function updateRangeInputs(): void {
   }
   const ranges = currentRanges(page);
   const range = ranges && union(ranges);
+  const { scale, offset } = rangeScaling(page);
   for (const input of [rangeMin, rangeMax]) {
     if (!rangeDraft && document.activeElement !== input) {
-      input.value = range ? formatNumber(input === rangeMin ? range[0] : range[1]) : '';
+      input.value = range ? formatNumber((input === rangeMin ? range[0] : range[1]) * scale + offset) : '';
     }
     input.setAttribute('aria-invalid', String(rangeDraft));
   }
@@ -909,13 +916,34 @@ function updateRangeInputs(): void {
       head.append(cell('th', ''), cell('th', bandLabel(page, shown[0])));
       rows.push(head);
     }
+    // In what the values measure: a negative scale turns the minimum into the maximum.
+    const colours = colorSamples(page, shown);
+    const shownValue = (c: ChannelStats, i: number, key: 'min' | 'max' | 'p02' | 'p98') => {
+      const flip = scalingOf(page, colours[i]).scale < 0;
+      const flipped = { min: 'max', max: 'min', p02: 'p98', p98: 'p02' } as const;
+      return formatNumber(measured(page, colours[i], c[flip ? flipped[key] : key]));
+    };
     for (const [label, key] of [['Min', 'min'], ['Max', 'max'], ['2%', 'p02'], ['98%', 'p98']] as const) {
       const row = document.createElement('tr');
-      row.append(cell('th', label), ...channels.map((c) => cell('td', formatNumber(c[key]))));
+      row.append(cell('th', label), ...channels.map((c, i) => cell('td', shownValue(c, i, key))));
+      rows.push(row);
+    }
+    const { unit } = sharedScaling(page, colours);
+    if (unit) {
+      const row = document.createElement('tr');
+      row.append(cell('th', 'Unit'), cell('td', unit));
       rows.push(row);
     }
   }
   statsList.replaceChildren(...rows);
+}
+
+/**
+ * The scaling of the range typed or shown in the histogram panel: that of the
+ * colour samples shown, if they share one (see sharedScaling).
+ */
+function rangeScaling(page: PageInfo): Scaling {
+  return sharedScaling(page, colorSamples(page, displayFor(page).bands));
 }
 
 function setCustomRange(range: [number, number], delay: number): void {
@@ -1100,8 +1128,11 @@ histCanvas.addEventListener('pointercancel', endHistDrag);
 
 for (const input of [rangeMin, rangeMax]) {
   input.addEventListener('change', () => {
-    const lo = Number(rangeMin.value);
-    const hi = Number(rangeMax.value);
+    // Typed in what the values measure; the contrast stretches stored values.
+    const page = currentPage();
+    const { scale, offset } = page ? rangeScaling(page) : { scale: 1, offset: 0 };
+    const lo = (Number(rangeMin.value) - offset) / scale;
+    const hi = (Number(rangeMax.value) - offset) / scale;
     if (rangeMin.value.trim() !== '' && rangeMax.value.trim() !== '' && Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
       setCustomRange([lo, hi], 0);
     } else {
@@ -1408,7 +1439,7 @@ async function runCommand(command: ViewerCommand): Promise<void> {
         notify(`The value of pixel ${x}, ${y} could not be read.`);
         return;
       }
-      text = values.map(formatNumber).join(', ');
+      text = copiedValues(page, values);
       break;
     }
     case 'copyPosition':
@@ -1490,7 +1521,9 @@ document.addEventListener('copy', (event) => {
   if (isMetadataOpen() || window.getSelection()?.toString() || !pointed?.values || !event.clipboardData) {
     return;
   }
-  event.clipboardData.setData('text/plain', pointed.values.map(formatNumber).join(', '));
+  const page = currentPage();
+  if (!page) return;
+  event.clipboardData.setData('text/plain', copiedValues(page, pointed.values));
   event.preventDefault();
 });
 
@@ -1527,9 +1560,20 @@ function formatValues(values: number[] | null): string {
     return '';
   }
   if (values.length === 1) {
-    return `${page.sampleLabels[0]}: ${formatNumber(values[0])}`;
+    // What the value measures, in its unit, and the value stored, where the file scales it (GDAL's scale and offset).
+    const scaling = scalingOf(page, 0);
+    const value = measured(page, 0, values[0]);
+    const data = value === value && values[0] !== page.noData;
+    const unit = scaling.unit && data ? ` ${scaling.unit}` : '';
+    const stored = isScaled(scaling) && data ? ` (stored ${formatNumber(values[0])})` : '';
+    return `${page.sampleLabels[0]}: ${formatNumber(value)}${unit}${stored}`;
   }
-  return values.map((v, i) => `${page.sampleLabels[i] ?? `S${i}`} ${formatNumber(v)}`).join('  ');
+  return values.map((v, i) => `${page.sampleLabels[i] ?? `S${i}`} ${formatNumber(measured(page, i, v))}`).join('  ');
+}
+
+/** Sample values as copied: what they measure, where the file scales them. */
+function copiedValues(page: PageInfo, values: number[]): string {
+  return values.map((v, i) => formatNumber(measured(page, i, v))).join(', ');
 }
 
 function formatBytes(bytes: number): string {
@@ -1609,10 +1653,23 @@ function renderInfo(): void {
       geoRows.push(['Centre', formatLatLon(latLon)]);
     }
   }
+  // GDAL's metadata: how each band's values scale, their unit and other items; then the image's items.
+  const gdalRows: [string, string][] = [];
+  page.bands.forEach((band, i) => {
+    const lines = [
+      ...(band.scale !== undefined ? [`Scale ${formatNumber(band.scale)}`] : []),
+      ...(band.offset !== undefined ? [`Offset ${formatNumber(band.offset)}`] : []),
+      ...(band.unit ? [`Unit ${band.unit}`] : []),
+      ...(band.items ?? []).map(([name, value]) => `${name}: ${value}`),
+    ];
+    if (lines.length) gdalRows.push([bandLabel(page, i), lines.join('\n')]);
+  });
+  gdalRows.push(...page.gdalItems);
   infoPanel.replaceChildren(
     ...section('File', fileRows),
     ...section(info.pages.length > 1 ? `Page ${pageIndex + 1}` : 'Image', pageRows),
     ...(geoRows.length ? section('Georeferencing', geoRows) : []),
+    ...(gdalRows.length ? section('GDAL metadata', gdalRows) : []),
     ...(page.texts.length || page.tags.length ? section('Tags', [...page.texts.map(textRow), ...page.tags]) : []),
   );
 }

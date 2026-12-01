@@ -10,13 +10,14 @@ import {
   type ColorModel,
   type FileInfo,
   type GeoInfo,
+  type BandInfo,
   type LatLonConversion,
   type LevelInfo,
   type PageInfo,
   type PixelWindow,
   type TextTagInfo,
 } from '../shared/protocol';
-import { rootElementName, textKind } from '../shared/xml';
+import { parseXml, rootElementName, textKind, type XmlElement } from '../shared/xml';
 import { decodeCcitt } from './ccitt';
 import { DeflateDecoder } from './deflate';
 import { canDecodeJpegScaled, JpegDecoder, usesNativeJpeg } from './jpeg';
@@ -121,6 +122,46 @@ const SAMPLE_FORMAT_NAMES: Record<number, string> = {
 
 /** Longer text tags are cut in the info panel; the whole text is shown on demand. */
 const MAX_TAG_TEXT = 1500;
+
+/**
+ * What GDAL's metadata (tag 42112, `<GDALMetadata><Item name="…" sample="…"
+ * role="…">value</Item>…`) says of each sample: its name, scale, offset, unit
+ * and other items (but statistics, which the viewer works out); and its items
+ * of the image as a whole. Items of a sample the page does not have are left out.
+ */
+function readGdalMetadata(text: string | undefined, spp: number): { bands: BandInfo[]; items: [string, string][] } {
+  const bands: BandInfo[] = Array.from({ length: spp }, () => ({}));
+  const items: [string, string][] = [];
+  const nodes = text ? parseXml(text) : null;
+  const root = nodes?.find((node): node is XmlElement => node.type === 'element' && node.name === 'GDALMetadata');
+  for (const item of root?.children ?? []) {
+    if (item.type !== 'element' || item.name !== 'Item') continue;
+    const attribute = (key: string) => item.attributes.find(([name]) => name === key)?.[1];
+    const name = attribute('name') ?? '';
+    const domain = attribute('domain');
+    const value = item.children.map((child) => (child.type === 'text' ? child.text : '')).join('').trim();
+    const sample = attribute('sample');
+    if (sample === undefined) {
+      if (name) items.push([domain ? `${domain}: ${name}` : name, value]);
+      continue;
+    }
+    const band = bands[Number(sample)];
+    if (!band || !/^\d+$/.test(sample)) continue;
+    // Older GDAL writes no role: the name says it then.
+    const role = attribute('role')?.toLowerCase() ?? (domain ? undefined : name.toLowerCase());
+    const number = Number(value);
+    if (role === 'description') {
+      if (value) band.name = value;
+    } else if ((role === 'scale' || role === 'offset') && value !== '' && Number.isFinite(number)) {
+      band[role] = number;
+    } else if (role === 'unittype') {
+      if (value) band.unit = value;
+    } else if (name && !name.startsWith('STATISTICS_')) {
+      (band.items ??= []).push([domain ? `${domain}: ${name}` : name, value]);
+    }
+  }
+  return { bands, items };
+}
 
 /** The text tags shown in the info panel, in order. */
 const TEXT_TAGS: [Tag, string][] = [
@@ -719,6 +760,10 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
   for (let i = labels.length; i < spp; i++) {
     labels.push(i === alphaIndex && hasAlpha ? 'A' : `S${i}`);
   }
+  const gdal = readGdalMetadata(await readTextTag(image, Tag.GdalMetadata), spp);
+  gdal.bands.forEach((band, i) => {
+    if (band.name) labels[i] = band.name;
+  });
 
   const noData = image.getGDALNoData();
 
@@ -774,6 +819,8 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
     levels: [],
     averaged: kind !== 'palette',
     sampleLabels: labels,
+    bands: gdal.bands,
+    gdalItems: gdal.items,
     geo,
     texts,
     tags,

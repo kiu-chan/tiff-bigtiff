@@ -154,8 +154,12 @@ export interface PageInfo {
   levels: LevelInfo[];
   /** Whether downsampling averages pixels (up to AVERAGE_LIMIT); palette indices cannot be averaged. */
   averaged: boolean;
-  /** Label of each sample, e.g. R, G, B, A. */
+  /** Label of each sample, e.g. R, G, B, A, or its name in GDAL's metadata. */
   sampleLabels: string[];
+  /** What GDAL's metadata (tag 42112) says of each sample, by sample index ({} where it says nothing). */
+  bands: BandInfo[];
+  /** GDAL's metadata items of the image as a whole, as [name, value] (prefixed by their domain, if any). */
+  gdalItems: [string, string][];
   geo: GeoInfo | null;
   /** Text tags (description, XMP, GDAL metadata, …), in the order the info panel shows them. */
   texts: TextTagInfo[];
@@ -163,6 +167,18 @@ export interface PageInfo {
   tags: [string, string][];
   /** Decoding problem detected up front (e.g. unsupported compression). */
   unsupported?: string;
+}
+
+/** What GDAL's metadata says of a sample (a band). */
+export interface BandInfo {
+  /** Its name (GDAL's band description). */
+  name?: string;
+  /** What its values measure is value × scale + offset, in `unit`. */
+  scale?: number;
+  offset?: number;
+  unit?: string;
+  /** Its other items, as [name, value], but statistics, which the viewer works out. */
+  items?: [string, string][];
 }
 
 /** A text tag of a page; its whole text is asked of the worker when needed (MainToWorker 'text'). */

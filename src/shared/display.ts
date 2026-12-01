@@ -4,6 +4,42 @@
  */
 import type { ChannelStats, ColorModel, PageInfo, ToneMode } from './protocol';
 
+/** How a sample's values convert to what they measure (GDAL's scale and offset), and its unit. */
+export interface Scaling {
+  scale: number;
+  offset: number;
+  unit: string;
+}
+
+/** The scaling of a sample: scale 1 and offset 0 where the file gives none. */
+export function scalingOf(page: PageInfo, sample: number): Scaling {
+  const band = page.bands[sample];
+  return { scale: band?.scale ?? 1, offset: band?.offset ?? 0, unit: band?.unit ?? '' };
+}
+
+/** Whether a scaling changes values. */
+export function isScaled(scaling: Scaling): boolean {
+  return scaling.scale !== 1 || scaling.offset !== 0;
+}
+
+/** A sample value in what it measures; NaN and NoData stay as they are. */
+export function measured(page: PageInfo, sample: number, value: number): number {
+  if (value !== value || value === page.noData) return value;
+  const { scale, offset } = scalingOf(page, sample);
+  return value * scale + offset;
+}
+
+/**
+ * The scaling of some samples shown with one range (a contrast range, typed or
+ * dragged): theirs if they share it and it keeps the order of values; none
+ * (scale 1, offset 0) otherwise, so that the range is in stored values.
+ */
+export function sharedScaling(page: PageInfo, samples: readonly number[]): Scaling {
+  const [first, ...rest] = samples.map((s) => scalingOf(page, s));
+  const same = rest.every((s) => s.scale === first.scale && s.offset === first.offset && s.unit === first.unit);
+  return first && same && first.scale > 0 ? first : { scale: 1, offset: 0, unit: '' };
+}
+
 /** Samples that can be shown on their own: all but alpha. */
 export function selectableBands(page: PageInfo): number[] {
   return Array.from({ length: page.samplesPerPixel }, (_, i) => i).filter((i) => i !== page.alphaSample);

@@ -1119,6 +1119,37 @@ await test('a long plain description is cut in its start, not in its whole text'
   }),
 );
 
+await test('GDAL metadata: band names, scale, offset and unit, and other items', () =>
+  withFixture('gdal_scaled_elevation.tif', async (tiff) => {
+    const page = tiff.pages[0].info;
+    assert.deepEqual(page.sampleLabels, ['Elevation']);
+    assert.deepEqual(page.bands, [{ name: 'Elevation', scale: 0.01, offset: 100, unit: 'm', items: [['SOURCE', 'survey 2026']] }]);
+    assert.deepEqual(page.gdalItems, [['AREA_OR_POINT', 'Area'], ['PROVENANCE: SURVEY', 'Flight 7']]);
+    assert.equal(lib.measured(page, 0, 1234), 112.34);
+    assert.deepEqual(lib.sharedScaling(page, [0]), { scale: 0.01, offset: 100, unit: 'm' });
+    // The tag is a text tag too.
+    assert.deepEqual(page.texts.map((t) => [t.label, t.kind, t.root]), [['Software', 'text', undefined], ['GDAL metadata', 'xml', 'GDALMetadata']]);
+  }),
+);
+
+await test('GDAL metadata: names without a role, items of a domain, bands the image lacks', () =>
+  withFixture('gdal_bands.tif', async (tiff) => {
+    const page = tiff.pages[0].info;
+    assert.deepEqual(page.sampleLabels, ['Blue', 'Green', 'Red', 'NIR']);
+    assert.deepEqual(page.bands[3], { name: 'NIR', scale: 0.0001, offset: -0.1, items: [['IMAGERY: WAVELENGTH', '842']] });
+    assert.equal(page.bands.length, 4);
+    assert.ok(Math.abs(lib.measured(page, 2, 3000) - 0.2) < 1e-12);
+    assert.deepEqual(lib.sharedScaling(page, [0, 1, 2]), { scale: 0.0001, offset: -0.1, unit: '' });
+    // Bands scaled otherwise, or a scale that turns values round, share no scaling.
+    const mixed = { ...page, bands: [{ scale: 2 }, { scale: 3 }] };
+    assert.deepEqual(lib.sharedScaling(mixed, [0, 1]), { scale: 1, offset: 0, unit: '' });
+    assert.deepEqual(lib.sharedScaling({ ...page, bands: [{ scale: -1 }] }, [0]), { scale: 1, offset: 0, unit: '' });
+    // NoData and NaN are not scaled.
+    assert.equal(lib.measured({ ...page, noData: 0 }, 0, 0), 0);
+    assert.ok(Number.isNaN(lib.measured(page, 0, NaN)));
+  }),
+);
+
 console.log('Overviews');
 await test('overview_f32.tif: views of a large page without levels, from its overview', () =>
   withFixture('overview_f32.tif', async (tiff) => {

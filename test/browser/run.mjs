@@ -578,6 +578,43 @@ await test('copy values and coordinates, and export the view', async () => {
   assertNoLogs();
 });
 
+await test('GDAL metadata: values in what they measure, in the readout, the histogram, the range and copies', async () => {
+  await open('gdal_scaled_elevation.tif');
+  await stable();
+  // Stored in centimetres above 100 m: 1000 + 10 x + y.
+  const { pos } = await readout();
+  const [x, y] = position(pos);
+  const stored = 1000 + 10 * x + y;
+  const metres = Number((stored * 0.01 + 100).toPrecision(6));
+  assert.equal(await text('statusValue'), `Elevation: ${metres} m (stored ${stored})`);
+  await browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'h', bubbles: true }))`);
+  await browser.waitFor(`document.getElementById('statsList').children.length > 0`);
+  const table = await browser.evaluate(`Array.from(document.getElementById('statsList').rows, (r) => Array.from(r.cells, (c) => c.textContent))`);
+  assert.deepEqual([table[0], table[1], table[4]], [['Min', '110'], ['Max', '141.89'], ['Unit', 'm']]);
+  assert.equal(await browser.evaluate(`document.getElementById('rangeMin').value`), '110');
+  // A range typed in metres: the centre is above it, then below it.
+  await choose('rangeMin', metres - 2);
+  await choose('rangeMax', metres - 1);
+  await stable();
+  assert.deepEqual((await centre()).slice(0, 3), [255, 255, 255], 'above the range: white');
+  await choose('rangeMin', metres + 1);
+  await choose('rangeMax', metres + 2);
+  await stable();
+  assert.deepEqual((await centre()).slice(0, 3), [0, 0, 0], 'below the range: black');
+  assert.equal(await browser.evaluate(`document.getElementById('rangeMax').value`), String(metres + 2));
+  // Copied: what the value measures.
+  await browser.evaluate(`(() => {
+    const r = document.getElementById('stage').getBoundingClientRect();
+    document.getElementById('stage').dispatchEvent(new MouseEvent('contextmenu', { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, bubbles: true }));
+  })()`);
+  assert.deepEqual(await browser.evaluate(`window.__host.command('copyValue')`), { type: 'copy', text: String(metres) });
+  await browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', bubbles: true }))`);
+  const panel = await text('info');
+  assert.match(panel, /Samples per pixel1 \(Elevation\)/);
+  assert.match(panel, /GDAL metadataBand 1 \(Elevation\)Scale 0\.01\nOffset 100\nUnit m\nSOURCE: survey 2026AREA_OR_POINTAreaPROVENANCE: SURVEYFlight 7/);
+  assertNoLogs();
+});
+
 await test('a masked image: what its mask masks is transparent, decoded at a reduced size too', async () => {
   await open('mask_jpeg_gray.tif');
   await stable();

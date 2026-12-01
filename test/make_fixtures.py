@@ -474,4 +474,30 @@ tifffile.imwrite(path('meta_xmp_gdal.tif'), gray8, metadata=None,
 long_text = '\n'.join(f'line {i}: setting {i * 7} applied' for i in range(200))
 tifffile.imwrite(path('meta_long_text.tif'), gray8, metadata=None, extratags=[text_tag(270, long_text)])
 
+# GDAL metadata (tag 42112): band names, scale and offset, units, other items.
+# An elevation model stored in centimetres above 100 m, as GDAL writes it.
+ey, ex = np.mgrid[0:200, 0:300]
+tifffile.imwrite(path('gdal_scaled_elevation.tif'), (1000 + ex * 10 + ey).astype(np.uint16), metadata=None, extratags=[text_tag(42112, (
+    '<GDALMetadata>\n'
+    '  <Item name="AREA_OR_POINT">Area</Item>\n'
+    '  <Item name="SURVEY" domain="PROVENANCE">Flight 7</Item>\n'
+    '  <Item name="SOURCE" sample="0">survey 2026</Item>\n'
+    '  <Item name="STATISTICS_MINIMUM" sample="0">1000</Item>\n'
+    '  <Item name="DESCRIPTION" sample="0" role="description">Elevation</Item>\n'
+    '  <Item name="OFFSET" sample="0" role="offset">100</Item>\n'
+    '  <Item name="SCALE" sample="0" role="scale">0.01</Item>\n'
+    '  <Item name="UNITTYPE" sample="0" role="unittype">m</Item>\n'
+    '</GDALMetadata>'))])
+# Four named bands of reflectance, one named as GDAL before 2.3 wrote it (no role),
+# an item of a domain, and an item of a band the image does not have.
+reflectance = np.stack([(500 + ex * 3 + k * 1000 + ey).astype(np.uint16) for k in range(4)])
+tifffile.imwrite(path('gdal_bands.tif'), reflectance, photometric='minisblack', planarconfig='separate', metadata=None, extratags=[text_tag(42112, (
+    '<GDALMetadata>'
+    + ''.join(f'<Item name="DESCRIPTION" sample="{k}" role="description">{name}</Item>' for k, name in enumerate(['Blue', 'Green', 'Red']))
+    + '<Item name="DESCRIPTION" sample="3">NIR</Item>'
+    + ''.join(f'<Item name="SCALE" sample="{k}" role="scale">0.0001</Item><Item name="OFFSET" sample="{k}" role="offset">-0.1</Item>' for k in range(4))
+    + '<Item name="WAVELENGTH" sample="3" domain="IMAGERY">842</Item>'
+    '<Item name="DESCRIPTION" sample="7" role="description">Nothing</Item>'
+    '</GDALMetadata>'))])
+
 print('fixtures written to', OUT)
