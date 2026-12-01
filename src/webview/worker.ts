@@ -15,6 +15,7 @@ import {
   overviewServes,
   overviewSize,
   readOverview,
+  isMasked,
   readPixel,
   readRegion,
   readTextTag,
@@ -520,7 +521,8 @@ async function handlePixel(message: Extract<MainToWorker, { type: 'pixel' }>): P
     const tiff = await opened!;
     const page = tiff.pages[message.page];
     const values = page && !page.info.unsupported ? await readPixel(page, message.x, message.y) : null;
-    post({ type: 'pixel', reqId: message.reqId, x: message.x, y: message.y, values });
+    const masked = values !== null && (await isMasked(page, message.x, message.y));
+    post({ type: 'pixel', reqId: message.reqId, x: message.x, y: message.y, values, ...(masked && { masked }) });
   } catch {
     post({ type: 'pixel', reqId: message.reqId, x: message.x, y: message.y, values: null });
   } finally {

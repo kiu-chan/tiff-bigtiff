@@ -251,21 +251,37 @@ with tifffile.TiffWriter(path('subifd_pyramid.tif'), bigtiff=True) as tw:
 
 
 # Transparency masks as GDAL writes them in a COG: the image, its mask
-# (NewSubfileType 4), then each pyramid level followed by its mask (5).
-def gdal_masked(name, data, photometric):
-    valid = np.zeros(data.shape[:2], bool)
-    valid[:, :data.shape[1] // 2] = True
+# (NewSubfileType 4), then each pyramid level followed by its mask (5). The
+# mask's edge is slanted, across tiles and the pixels a view averages, and the
+# pixels it masks are black, as GDAL fills them: none may show, or count.
+def mask_valid(height, width):
+    my, mx = np.mgrid[0:height, 0:width]
+    return (mx + my // 2) < int(0.6 * width)
+
+
+def gdal_masked(name, data, photometric, compression='zlib', levels=(2, 4), tile=(256, 256), mask_tile=None, rowsperstrip=None):
+    valid = mask_valid(*data.shape[:2])
+    data = data.copy()
+    data[~valid] = 0
+    blocks = dict(tile=tile) if tile else dict(rowsperstrip=rowsperstrip)
+    mask_blocks = dict(tile=mask_tile) if mask_tile else blocks
     with tifffile.TiffWriter(path(name)) as tw:
-        tw.write(data, photometric=photometric, tile=(256, 256), compression='zlib', subfiletype=0)
-        tw.write(valid, photometric='minisblack', tile=(256, 256), compression='zlib', subfiletype=4)
-        for f in (2, 4):
-            tw.write(data[::f, ::f], photometric=photometric, tile=(256, 256), compression='zlib', subfiletype=1)
-            tw.write(valid[::f, ::f], photometric='minisblack', tile=(256, 256), compression='zlib', subfiletype=5)
+        tw.write(data, photometric=photometric, compression=compression, subfiletype=0, **blocks)
+        tw.write(valid, photometric='minisblack', compression='zlib', subfiletype=4, **mask_blocks)
+        for f in levels:
+            tw.write(data[::f, ::f], photometric=photometric, compression=compression, subfiletype=1, **blocks)
+            tw.write(valid[::f, ::f], photometric='minisblack', compression='zlib', subfiletype=5, **mask_blocks)
 
 
 masked = (100 + np.add.outer(np.arange(1024), np.arange(1024)) % 50).astype(np.uint8)
 gdal_masked('mask_gdal_gray.tif', masked, 'minisblack')
 gdal_masked('mask_gdal_rgb.tif', np.stack([masked, masked, masked], -1), 'rgb')
+# Strips, masked by tiles of another size.
+gdal_masked('mask_strips.tif', masked[:200, :300], 'minisblack', levels=(), tile=None, rowsperstrip=16, mask_tile=(64, 64))
+# Tiles decoded at a reduced size (JPEG 2000 in Node; JPEG in the browser), masked at full size.
+ramp = (100 + np.add.outer(np.arange(1024), np.arange(1024)) // 32).astype(np.uint8)
+gdal_masked('mask_j2k.tif', ramp, 'minisblack', compression='jpeg2000', levels=())
+gdal_masked('mask_jpeg_gray.tif', np.tile(ramp, (2, 2)), 'minisblack', compression='jpeg', levels=())
 tifffile.imwrite(path('mask_only.tif'), np.eye(64, dtype=bool), photometric='minisblack', subfiletype=4)
 # A reduced image of another bit depth is not a pyramid level of the page before it.
 with tifffile.TiffWriter(path('reduced_other_bits.tif')) as tw:

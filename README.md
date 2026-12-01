@@ -17,7 +17,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 - **Compression**: none, LZW, Deflate, JPEG, JPEG 2000 (including Aperio's), PackBits, Zstandard, WebP, LERC, and CCITT fax (modified Huffman RLE, Group 3, Group 4).
 - **Pixel formats**: unsigned integers of 1 to 32 or 64 bits, signed integers of 8, 16, 24, 32 or 64 bits, 16/32/64-bit floating point; either byte order, tiled or striped, chunky or planar.
 - **Colour models**: grayscale (WhiteIsZero / BlackIsZero), RGB, palette, CMYK, YCbCr, CIE L\*a\*b\*, with alpha (associated or unassociated).
-- **High bit depth and float data** are contrast-stretched: *min–max*, *2%–98%*, the *full range* of the data type, or a *custom* range. NaN and GDAL NoData pixels are shown as transparent and left out of the statistics.
+- **High bit depth and float data** are contrast-stretched: *min–max*, *2%–98%*, the *full range* of the data type, or a *custom* range. NaN and GDAL NoData pixels, and those a transparency mask masks (GDAL's internal masks, as in Cloud Optimized GeoTIFFs), are shown as transparent and left out of the statistics.
 - **Histogram** of the values shown, with their statistics: drag across it, or type a minimum and maximum, to choose the values shown from black to white.
 - **Bands**: show any band of a multi-band image (satellite imagery, fluorescence channels…) on its own, or three bands as an RGB composite.
 - **Colour maps** for single-band images: viridis, magma, inferno, plasma, turbo, inverted grey, and red, green, blue, cyan, magenta or yellow.

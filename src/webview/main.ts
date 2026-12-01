@@ -386,7 +386,7 @@ async function onWorkerMessage(message: WorkerToMain): Promise<void> {
       break;
     case 'pixel': {
       if (message.reqId === pixelReq) {
-        statusValue.textContent = formatValues(message.values);
+        statusValue.textContent = formatValues(message.values) + (message.masked ? '  (masked)' : '');
         if (pointed && pointed.x === message.x && pointed.y === message.y) {
           pointed.values = message.values;
         }
@@ -1587,6 +1587,9 @@ function renderInfo(): void {
   }
   if (page.noData !== null) {
     pageRows.push(['NoData', String(page.noData)]);
+  }
+  if (page.masked) {
+    pageRows.push(['Mask', 'Transparency mask in the file: the pixels it masks are transparent']);
   }
   const geoRows: [string, string][] = [];
   if (page.geo) {

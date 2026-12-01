@@ -530,6 +530,39 @@ await test('subifd_pyramid.tif uses the levels in its SubIFDs', () =>
   }),
 );
 
+/** Where the masks of the masked fixtures leave the image (make_fixtures.py, mask_valid). */
+const maskValid = (x, y, width = 1024) => x + Math.floor(y / 2) < Math.floor(0.6 * width);
+
+/**
+ * The box filter of readRegion done the plain way: each output pixel the mean of
+ * the pixels of `value` the mask leaves among those whose index maps to it; NaN if none.
+ */
+function maskedMeans([x0, y0, x1, y1], ow, oh, value, valid) {
+  const sums = new Float64Array(ow * oh);
+  const counts = new Uint32Array(ow * oh);
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      if (!valid(x, y)) continue;
+      const o = Math.min(oh - 1, Math.floor(((y - y0) * oh) / (y1 - y0))) * ow + Math.min(ow - 1, Math.floor(((x - x0) * ow) / (x1 - x0)));
+      sums[o] += value(x, y);
+      counts[o]++;
+    }
+  }
+  return Array.from(sums, (sum, o) => (counts[o] ? sum / counts[o] : NaN));
+}
+
+function assertSameValues(actual, expected, tolerance, what) {
+  assert.equal(actual.length, expected.length, what);
+  for (let i = 0; i < expected.length; i++) {
+    const [a, e] = [actual[i], expected[i]];
+    if (Number.isNaN(e) || Number.isNaN(a)) {
+      assert.ok(Number.isNaN(e) && Number.isNaN(a), `${what}: pixel ${i} is ${a}, expected ${e}`);
+    } else {
+      assert.ok(Math.abs(a - e) <= tolerance, `${what}: pixel ${i} is ${a}, expected ${e}`);
+    }
+  }
+}
+
 for (const name of ['mask_gdal_gray.tif', 'mask_gdal_rgb.tif']) {
   await test(`${name}: masks are kept apart from the pages and their pyramid levels`, () =>
     withFixture(name, async (tiff) => {
@@ -543,17 +576,81 @@ for (const name of ['mask_gdal_gray.tif', 'mask_gdal_rgb.tif']) {
         page.mask.map((image) => image.getWidth()),
         [1024, 512, 256],
       );
-      // Zoomed out, the view comes from the image's smallest level, not from its mask.
+      // Zoomed out, the view comes from the image's smallest level, not from its mask, which
+      // makes the pixels it masks transparent.
       const preview = await render(page, [0, 0, 1024, 1024], 256, 256, 'full');
       assert.equal(preview.image, page.images[2]);
-      for (const [x, y] of [[10, 10], [200, 100]]) {
+      assert.equal(page.info.masked, true);
+      assert.equal(page.info.hasAlpha, true);
+      for (const [x, y] of [[10, 10], [100, 20], [200, 100], [255, 255]]) {
         const value = 100 + ((x * 4 + y * 4) % 50);
-        assert.deepEqual(pixel(preview, x, y), [value, value, value, 255], `pixel ${x}, ${y}`);
+        const shown = maskValid(x * 4, y * 4) ? [value, value, value, 255] : [0, 0, 0, 0];
+        assert.deepEqual(pixel(preview, x, y), shown, `pixel ${x}, ${y}`);
       }
       return preview;
     }),
   );
 }
+
+for (const [name, samples] of [['mask_gdal_gray.tif', [0]], ['mask_gdal_rgb.tif', [0, 1, 2]]]) {
+  await test(`${name}: what the mask masks is left out of averages and statistics, and is transparent`, () =>
+    withFixture(name, async (tiff) => {
+      const page = tiff.pages[0];
+      const value = (x, y) => 100 + ((x + y) % 50);
+      // 10.24 pixels per output pixel: output pixels across the mask's edge average only what it leaves.
+      for (const window of [[0, 0, 1024, 1024], [300, 200, 900, 700]]) {
+        const { data } = await lib.readRegion(page, page.images[0], window, 100, 100, {}, samples);
+        const expected = maskedMeans(window, 100, 100, value, maskValid);
+        for (const band of data) assertSameValues(band, expected, 1e-3, `averaged ${window}`);
+        lib.addStats(page, samples, data);
+      }
+      for (const sample of samples) {
+        const stats = page.sampleStats.get(sample);
+        assert.ok(stats.min >= 100 && stats.max <= 149, `statistics of the masked black left out: ${stats.min}..${stats.max}`);
+      }
+      // At full size, masked pixels are NaN in every sample.
+      const window = [580, 0, 620, 40];
+      const { data } = await lib.readRegion(page, page.images[0], window, 40, 40, {}, samples);
+      const exact = maskedMeans(window, 40, 40, value, maskValid);
+      for (const band of data) assertSameValues(band, exact, 0, 'full size');
+      assert.equal(await lib.isMasked(page, 10, 10), false);
+      assert.equal(await lib.isMasked(page, 1000, 10), true);
+    }),
+  );
+}
+
+await test('mask_strips.tif: strips masked by tiles of another size', () =>
+  withFixture('mask_strips.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    const valid = (x, y) => maskValid(x, y, 300);
+    const value = (x, y) => 100 + ((x + y) % 50);
+    const full = await lib.readRegion(page, page.images[0], [0, 0, 300, 200], 300, 200);
+    assertSameValues(full.data[0], maskedMeans([0, 0, 300, 200], 300, 200, value, valid), 0, 'full size');
+    const reduced = await lib.readRegion(page, page.images[0], [0, 0, 300, 200], 70, 45);
+    assertSameValues(reduced.data[0], maskedMeans([0, 0, 300, 200], 70, 45, value, valid), 1e-3, 'averaged');
+  }),
+);
+
+await test('mask_j2k.tif: tiles decoded at a reduced size are masked where their pixels are centred', () =>
+  withFixture('mask_j2k.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    assert.equal(page.scalable, true);
+    const { data } = await lib.readRegion(page, page.images[0], [0, 0, 1024, 1024], 256, 256);
+    // Decoded at a quarter of their size: each output pixel is one decoded pixel, centred 2 pixels in.
+    let masked = 0;
+    for (let j = 0; j < 256; j++) {
+      for (let i = 0; i < 256; i++) {
+        const v = data[0][j * 256 + i];
+        const [x, y] = [i * 4 + 2, j * 4 + 2];
+        assert.equal(Number.isNaN(v), !maskValid(x, y), `pixel ${i}, ${j}`);
+        if (Number.isNaN(v)) masked++;
+        // Away from the mask's edge, the ramp (the wavelet's low band blurs across it).
+        else if (maskValid(x + 16, y + 16)) assert.ok(Math.abs(v - (100 + Math.floor((x + y) / 32))) <= 2, `pixel ${i}, ${j}: ${v}`);
+      }
+    }
+    assert.ok(masked > 40000, `${masked} masked`); // about 65% of the image
+  }),
+);
 
 await test('mask_only.tif: a file of masks alone shows them', () =>
   withFixture('mask_only.tif', async (tiff) => {

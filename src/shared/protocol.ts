@@ -148,6 +148,8 @@ export interface PageInfo {
   layout: string;
   hasAlpha: boolean;
   noData: number | null;
+  /** Whether the page has a transparency mask (GDAL's internal mask), which makes the pixels it masks transparent. */
+  masked?: boolean;
   /** Full resolution first, then reduced-resolution overviews (largest first). */
   levels: LevelInfo[];
   /** Whether downsampling averages pixels (up to AVERAGE_LIMIT); palette indices cannot be averaged. */
@@ -266,7 +268,8 @@ export type WorkerToMain =
       final: boolean;
     }
   | { type: 'tileError'; generation: number; id: string; message: string }
-  | { type: 'pixel'; reqId: number; x: number; y: number; values: number[] | null }
+  /** `masked`: the page's transparency mask masks the pixel. */
+  | { type: 'pixel'; reqId: number; x: number; y: number; values: number[] | null; masked?: boolean }
   /** Null when the view has no contrast to adjust (e.g. a palette image) or cannot be read. */
   | { type: 'stats'; reqId: number; page: number; bands: number[]; stats: ViewStats | null }
   /** Null if the tag could not be read. */

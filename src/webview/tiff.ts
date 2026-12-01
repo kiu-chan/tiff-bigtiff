@@ -312,7 +312,8 @@ export interface Page {
   noDataValue: number | null;
   /**
    * The page's transparency mask (NewSubfileType 4, as GDAL writes them), full
-   * size first, then its reduced levels. Not shown yet.
+   * size first, then its reduced levels. Pixels it masks (0) are read as NaN in
+   * every sample: transparent, and left out of averages and statistics.
    */
   mask?: GeoTIFFImage[];
 }
@@ -420,8 +421,15 @@ export async function openTiff(source: MessageSource): Promise<OpenedTiff> {
       page.images.push(...(await subIfdLevels(tiff, page)));
       page.images.sort((a, b) => b.getWidth() - a.getWidth());
       page.mask?.sort((a, b) => b.getWidth() - a.getWidth());
-      for (const image of page.images) {
+      for (const mask of page.mask ?? []) {
+        await bitsPerSampleOf(mask); // masks are bilevel, often without the tag
+      }
+      for (const image of [...page.images, ...(page.mask ?? [])]) {
         await chopStrips(image);
+      }
+      if (page.mask) {
+        page.info.hasAlpha = true;
+        page.info.masked = true;
       }
       page.info.levels = page.images.map(
         (image): LevelInfo => ({
@@ -627,14 +635,19 @@ async function chopStrips(image: GeoTIFFImage): Promise<void> {
   choppedImages.add(image);
 }
 
-async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
-  const spp = image.getSamplesPerPixel();
+/** The bits of each sample of an image. BitsPerSample defaults to 1 (bilevel) when absent: geotiff.js, which requires the tag, is given it then. */
+async function bitsPerSampleOf(image: GeoTIFFImage): Promise<number[]> {
   const bitsPerSample = toArray(await tagValue(image, Tag.BitsPerSample));
   if (bitsPerSample.length === 0) {
-    // BitsPerSample defaults to 1 (bilevel) when absent; geotiff.js requires the tag.
-    bitsPerSample.push(...new Array<number>(spp).fill(1));
+    bitsPerSample.push(...new Array<number>(image.getSamplesPerPixel()).fill(1));
     (image.getFileDirectory().actualizedFields as Map<number, unknown>).set(Tag.BitsPerSample, Uint16Array.from(bitsPerSample));
   }
+  return bitsPerSample;
+}
+
+async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
+  const spp = image.getSamplesPerPixel();
+  const bitsPerSample = await bitsPerSampleOf(image);
   const bits = bitsPerSample[0];
   const format = toArray(await tagValue(image, Tag.SampleFormat))[0] ?? 1;
   const photometric = Number((await tagValue(image, Tag.Photometric)) ?? (spp >= 3 ? 2 : 1));
@@ -998,6 +1011,65 @@ export interface RegionOptions {
   onRows?: (rows: number, snapshot: () => Sample[]) => void;
 }
 
+/** The level of a page's mask that masks `image` (a level of the page): the one of its size. */
+function maskOf(page: Page, image: GeoTIFFImage): GeoTIFFImage | undefined {
+  return page.mask?.find((mask) => sameSize(mask, image));
+}
+
+/**
+ * Which pixels of a block of an image its mask leaves (non-zero) or masks (0),
+ * at the size the block is decoded at (1/`reduction`), each from the mask pixel
+ * at its centre, as readRegion places them. The mask's blocks need not be the
+ * image's; where they are, at full size, the mask's block is used as it is.
+ */
+async function maskBlock(
+  mask: GeoTIFFImage,
+  tileX: number,
+  tileY: number,
+  tw: number,
+  blockHeight: number,
+  reduction: number,
+  priority?: () => number,
+): Promise<Uint8Array> {
+  const rtw = tw / reduction;
+  const rh = Math.ceil(blockHeight / reduction);
+  const mtw = mask.getTileWidth();
+  const mth = mask.getTileHeight();
+  const read = async (bx: number, by: number) => new Uint8Array((await readTiles(mask, bx, by, [0], 1, priority)).data[0]);
+  if (reduction === 1 && mtw === tw && tileX % mtw === 0 && tileY % mth === 0 && blockHeight <= mth) {
+    const block = await read(tileX / mtw, tileY / mth);
+    return block.length >= rtw * rh ? block : Uint8Array.from({ length: rtw * rh }, (_, i) => block[i] ?? 0);
+  }
+  const shift = Math.log2(reduction);
+  const half = reduction >> 1;
+  const xs = Int32Array.from({ length: rtw }, (_, k) => Math.min(mask.getWidth() - 1, tileX + (k << shift) + half));
+  const ys = Int32Array.from({ length: rh }, (_, r) => Math.min(mask.getHeight() - 1, tileY + (r << shift) + half));
+  const bx0 = Math.floor(xs[0] / mtw);
+  const bx1 = Math.floor(xs[rtw - 1] / mtw);
+  const by0 = Math.floor(ys[0] / mth);
+  const by1 = Math.floor(ys[rh - 1] / mth);
+  const blocks: Uint8Array[][] = await Promise.all(
+    Array.from({ length: by1 - by0 + 1 }, (_, j) => Promise.all(Array.from({ length: bx1 - bx0 + 1 }, (_, i) => read(bx0 + i, by0 + j)))),
+  );
+  const column = Int32Array.from(xs, (x) => Math.floor(x / mtw) - bx0);
+  const offset = Int32Array.from(xs, (x) => x % mtw);
+  const valid = new Uint8Array(rtw * rh);
+  for (let r = 0; r < rh; r++) {
+    const row = blocks[Math.floor(ys[r] / mth) - by0];
+    const start = (ys[r] % mth) * mtw;
+    for (let k = 0; k < rtw; k++) valid[r * rtw + k] = row[column[k]][start + offset[k]] ?? 0;
+  }
+  return valid;
+}
+
+/** Whether a full-resolution pixel of a page is masked (see Page.mask). */
+export async function isMasked(page: Page, x: number, y: number): Promise<boolean> {
+  const mask = page.mask?.[0];
+  if (!mask) return false;
+  // The pointer readout goes ahead of rendering work.
+  return (await maskBlock(mask, x, y, 1, 1, 1, () => -1))[0] === 0;
+}
+
 /**
  * Picks the smallest pyramid level that still has at least the requested
  * resolution and maps the full-resolution window into it.
@@ -1007,7 +1079,8 @@ export function chooseLevel(page: Page, window: PixelWindow, outWidth: number): 
   const scale = outWidth / (window[2] - window[0]);
   let image = full;
   for (const candidate of page.images) {
-    if (candidate.getWidth() / full.getWidth() >= scale * 0.98) {
+    // A masked page's levels without a mask of their own are not used (GDAL masks every level).
+    if (candidate.getWidth() / full.getWidth() >= scale * 0.98 && (!page.mask || maskOf(page, candidate))) {
       image = candidate;
     }
   }
@@ -2092,6 +2165,7 @@ export async function readRegion(
   const exact = ow === ww && oh === wh;
   const average = !exact && page.info.averaged && ww * wh <= AVERAGE_LIMIT;
   const noData = page.noDataSample;
+  const mask = maskOf(page, image);
 
   // Averaging: the output pixel of each column and row of the window. Sampling: the image pixel of each output column and row.
   let srcX: Int32Array | null = null;
@@ -2128,7 +2202,9 @@ export async function readRegion(
   // output pixel averages several pixels of a block (adding the sums is then
   // little work); not where geotiff.js unpacks the decoded values. The region's
   // sums are the same either way (see processTile), and whether threads are on or off.
+  // (Not with a mask, which the threads do not read.)
   const sumOnThreads =
+    !mask &&
     average &&
     ww * wh >= BLOCKWISE_FACTOR * reduction * reduction * ow * oh &&
     !unpackedAfterDecoding(image) &&
@@ -2140,9 +2216,10 @@ export async function readRegion(
   );
 
   const layout = await layoutOf(image);
+  // Masked pixels are NaN, which only floats hold.
   const nearestType = (s: number): new (length: number) => Sample => {
     const { format, bytes } = layout[samples[s]];
-    return format === 1 && bytes === 1 ? Uint8Array : format === 1 && bytes === 2 ? Uint16Array : Float32Array;
+    return mask ? Float32Array : format === 1 && bytes === 1 ? Uint8Array : format === 1 && bytes === 2 ? Uint16Array : Float32Array;
   };
   // Sampled values, or (averaging) the sums of each sample and how many pixels each output pixel has.
   const out: Sample[] = average ? [] : samples.map((_, s) => new (nearestType(s))(n));
@@ -2167,7 +2244,8 @@ export async function readRegion(
   /** Per tile: the output column of each tile column (averaging), or the reverse (sampling). */
   const columns = new Int32Array(Math.max(rtw, ow) + 1);
 
-  const processTile = (tx: number, ty: number, buffers: ArrayBufferLike[], made: BlockSums | undefined) => {
+  /** `valid`: which pixels of the block (as decoded) the page's mask leaves, if it has one (see maskBlock). */
+  const processTile = (tx: number, ty: number, buffers: ArrayBufferLike[], made: BlockSums | undefined, valid?: Uint8Array) => {
     if (made) {
       addSums(made, target);
       return;
@@ -2237,7 +2315,7 @@ export async function readRegion(
         if (more === 1) {
           for (let k = 0, i = p0 * s0 + o0; k < cols; k++, i += s0) {
             const v = a0[i];
-            if (v !== v || v === noData) continue;
+            if (v !== v || v === noData || (valid && valid[p0 + k] === 0)) continue;
             const o = oyBase + columns[k];
             cnt[o]++;
             sum0[o] += v;
@@ -2245,7 +2323,7 @@ export async function readRegion(
         } else if (more === 3) {
           for (let k = 0, p = p0; k < cols; k++, p++) {
             const v = a0[p * s0 + o0];
-            if (v !== v || v === noData) continue;
+            if (v !== v || v === noData || (valid && valid[p] === 0)) continue;
             const o = oyBase + columns[k];
             cnt[o]++;
             sum0[o] += v;
@@ -2255,7 +2333,7 @@ export async function readRegion(
         } else {
           for (let k = 0, p = p0; k < cols; k++, p++) {
             const v = a0[p * s0 + o0];
-            if (v !== v || v === noData) continue;
+            if (v !== v || v === noData || (valid && valid[p] === 0)) continue;
             const o = oyBase + columns[k];
             cnt[o]++;
             sum0[o] += v;
@@ -2304,6 +2382,15 @@ export async function readRegion(
         }
       }
     }
+    if (valid) {
+      for (let oy = oy0; oy < oy1; oy++) {
+        const rowBase = ((srcY![oy] - tileY) >> shift) * rtw;
+        const dstBase = oy * ow + ox0;
+        for (let k = 0; k < cols; k++) {
+          if (valid[rowBase + columns[k]] === 0) for (const dst of out) dst[dstBase + k] = NaN;
+        }
+      }
+    }
   };
 
   const finish = (rows: number): Sample[] => {
@@ -2328,8 +2415,10 @@ export async function readRegion(
     const decoded = batch.map(([tx, ty]) =>
       readTiles(image, tx, ty, planar === 1 ? [0] : samples, reduction, options.priority, sumOnThreads ? sumRequest(tx, ty) : undefined),
     );
-    decoded.forEach((p) => p.catch(() => undefined)); // failures surface where awaited, below
-    return { batch, decoded };
+    const masks = mask && batch.map(([tx, ty]) => maskBlock(mask, tx * tw, ty * th, tw, image.getBlockHeight(ty), reduction, options.priority));
+    // Failures surface where awaited, below.
+    for (const p of [...decoded, ...(masks ?? [])]) p.catch(() => undefined);
+    return { batch, decoded, masks };
   };
   let next: ReturnType<typeof startBatch> | undefined;
   let done = 0;
@@ -2342,11 +2431,11 @@ export async function readRegion(
     // Decoded together, used in order: sums of float values (averages over tile
     // edges) then do not depend on which decode finishes first. The next batch
     // is read and decoded meanwhile.
-    const { batch, decoded } = next ?? startBatch(i);
+    const { batch, decoded, masks } = next ?? startBatch(i);
     next = i + batchSize < blocks.length ? startBatch(i + batchSize) : undefined;
     for (let k = 0; k < batch.length; k++) {
       const block = await decoded[k];
-      processTile(batch[k][0], batch[k][1], block.data, block.sums);
+      processTile(batch[k][0], batch[k][1], block.data, block.sums, await masks?.[k]);
       options.onProgress?.(++done, total);
     }
     const fullRows = Math.floor(Math.min(blocks.length, i + batchSize) / tileCols.length);

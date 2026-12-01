@@ -578,6 +578,36 @@ await test('copy values and coordinates, and export the view', async () => {
   assertNoLogs();
 });
 
+await test('a masked image: what its mask masks is transparent, decoded at a reduced size too', async () => {
+  await open('mask_jpeg_gray.tif');
+  await stable();
+  // Fitted, the image's centre is masked: the checkerboard shows through, not the black under the mask.
+  await readout();
+  assert.match(await text('statusValue'), /^Value: 0 {2}\(masked\)$/);
+  const [r, g, b, a] = await centre();
+  assert.ok(r === g && g === b && r > 0 && a === 255, `the checkerboard shows through: ${[r, g, b, a]}`);
+  // On the left, at the same height, the mask leaves the image: its ramp, as JPEG keeps it.
+  const left = await browser.evaluate(`(async () => {
+    const stage = document.getElementById('stage');
+    const value = document.getElementById('statusValue');
+    value.textContent = '';
+    const r = stage.getBoundingClientRect();
+    const c = document.getElementById('canvas').getBoundingClientRect();
+    const x = c.left + (r.width - Math.min(r.width, r.height)) / 2 + Math.min(r.width, r.height) * 0.05;
+    stage.dispatchEvent(new PointerEvent('pointermove', { clientX: x, clientY: r.top + r.height / 2, bubbles: true, pointerId: 1 }));
+    for (let i = 0; i < 200 && !value.textContent; i++) await new Promise((r) => setTimeout(r, 25));
+    return [document.getElementById('statusPos').textContent, value.textContent];
+  })()`);
+  const [x, y] = position(left[0]);
+  assert.ok(x + Math.floor(y / 2) < 1228, `${x}, ${y} is left by the mask`);
+  const ramp = 100 + Math.floor(((x % 1024) + (y % 1024)) / 32);
+  const value = Number(left[1].replace('Value: ', ''));
+  assert.ok(Math.abs(value - ramp) <= 3, `${left[1]} at ${x}, ${y}, about ${ramp}`);
+  await browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', bubbles: true }))`);
+  assert.match(await text('info'), /MaskTransparency mask in the file/);
+  assertNoLogs();
+});
+
 console.log('Metadata');
 
 /** Clicks the View button of a text tag in the info panel, and waits for the metadata viewer. */
