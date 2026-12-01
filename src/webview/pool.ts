@@ -7,7 +7,9 @@
  * as the worker would (createBlockDecoder), and the same sums, so the values are
  * those of doing it all on one thread, only sooner.
  */
+import type { WasmName } from '../shared/protocol';
 import { setJpeg2000Wasm } from './jpeg2000';
+import { setJpegXlWasm } from './jpegxl';
 import {
   createBlockDecoder,
   sumBlock,
@@ -19,6 +21,7 @@ import {
   type DecodeThreads,
   type SumRequest,
 } from './tiff';
+import { WasmRequests } from './wasm';
 
 /** Name of the decoder threads, by which the worker script knows what it is to do. */
 const THREAD_NAME = 'tiff-decoder';
@@ -31,16 +34,16 @@ const THREAD_DECODERS = 32;
 
 type ToThread =
   | { type: 'decode'; id: number; key: string; spec: DecoderSpec; buffers: ArrayBuffer[]; reduction: number; sums?: SumRequest }
-  /** The JPEG 2000 decoder's WebAssembly, or why it could not be loaded. */
-  | { type: 'wasm'; data: ArrayBuffer | null; message?: string };
+  /** A decoder's WebAssembly, or why it could not be loaded. */
+  | { type: 'wasm'; name: WasmName; data: ArrayBuffer | null; message?: string };
 
 type FromThread =
   /** The thread has started: it takes blocks from now on. */
   | { type: 'ready' }
   | { type: 'decoded'; id: number; data: ArrayBuffer[]; sums?: BlockSums }
   | { type: 'failed'; id: number; message: string }
-  /** Asks for the JPEG 2000 decoder's WebAssembly, the first time a block needs it. */
-  | { type: 'wasm' };
+  /** Asks for a decoder's WebAssembly, the first time a block needs it. */
+  | { type: 'wasm'; name: WasmName };
 
 /** Whether this worker is a decoder thread, rather than the viewer's worker. */
 export function isDecoderThread(): boolean {
@@ -57,14 +60,10 @@ export function serveDecoding(): void {
     postMessage(message: FromThread, transfer?: Transferable[]): void;
     onmessage: ((event: MessageEvent<ToThread>) => void) | null;
   };
-  let wasmWaiters: { resolve: (data: ArrayBuffer) => void; reject: (error: Error) => void }[] = [];
-  setJpeg2000Wasm(
-    () =>
-      new Promise((resolve, reject) => {
-        wasmWaiters.push({ resolve, reject });
-        if (wasmWaiters.length === 1) scope.postMessage({ type: 'wasm' });
-      }),
-  );
+  // The decoders keep the WebAssembly they are given.
+  const wasm = new WasmRequests((name) => scope.postMessage({ type: 'wasm', name }), false);
+  setJpeg2000Wasm(() => wasm.get('openjpeg'));
+  setJpegXlWasm(() => wasm.get('libjxl'));
   const decoders = new Map<string, Promise<BlockDecoder>>();
   const decoderOf = (key: string, spec: DecoderSpec): Promise<BlockDecoder> => {
     const decoder = decoders.get(key) ?? createBlockDecoder(spec);
@@ -75,12 +74,7 @@ export function serveDecoding(): void {
   };
   scope.onmessage = async ({ data: message }) => {
     if (message.type === 'wasm') {
-      const waiters = wasmWaiters;
-      wasmWaiters = [];
-      for (const waiter of waiters) {
-        if (message.data) waiter.resolve(message.data);
-        else waiter.reject(new Error(message.message ?? 'The JPEG 2000 decoder could not be loaded.'));
-      }
+      wasm.answer(message.name, message.data, message.message);
       return;
     }
     const { id, key, spec, buffers, reduction } = message;
@@ -166,8 +160,8 @@ export class DecodePool implements DecodeThreads {
     /** The worker's script, which the threads run. */
     private readonly script: Blob,
     readonly size: number,
-    /** The JPEG 2000 decoder's WebAssembly, for threads that ask for it. */
-    private readonly wasm: () => Promise<ArrayBuffer>,
+    /** The decoders' WebAssembly, for threads that ask for it. */
+    private readonly wasm: (name: WasmName) => Promise<ArrayBuffer>,
   ) {
     this.turns.port1.onmessage = () => this.takeTurn();
   }
@@ -289,13 +283,19 @@ export class DecodePool implements DecodeThreads {
 
   private onMessage(thread: Thread, message: FromThread): void {
     if (message.type === 'wasm') {
-      this.wasm().then(
+      const { name } = message;
+      this.wasm(name).then(
         (data) => {
           const copy = data.slice(0);
-          thread.worker.postMessage({ type: 'wasm', data: copy } satisfies ToThread, [copy]);
+          thread.worker.postMessage({ type: 'wasm', name, data: copy } satisfies ToThread, [copy]);
         },
         (error: unknown) =>
-          thread.worker.postMessage({ type: 'wasm', data: null, message: error instanceof Error ? error.message : String(error) } satisfies ToThread),
+          thread.worker.postMessage({
+            type: 'wasm',
+            name,
+            data: null,
+            message: error instanceof Error ? error.message : String(error),
+          } satisfies ToThread),
       );
       return;
     }

@@ -46,7 +46,8 @@ export function canDecodeJpegScaled(): boolean {
 let canvas: OffscreenCanvas | undefined;
 let context: OffscreenCanvasRenderingContext2D | undefined;
 
-function pixelsOf(bitmap: CanvasImageSource, width: number, height: number): Uint8ClampedArray {
+/** The RGBA pixels of a decoded image, drawn on a canvas kept for the purpose. */
+export function pixelsOf(bitmap: CanvasImageSource, width: number, height: number): Uint8ClampedArray {
   if (!canvas || canvas.width < width || canvas.height < height) {
     canvas = new OffscreenCanvas(Math.max(width, canvas?.width ?? 0), Math.max(height, canvas?.height ?? 0));
     context = canvas.getContext('2d', { willReadFrequently: true })!;

@@ -33,6 +33,7 @@ await esbuild.build({
       `export * from './src/shared/colormaps.ts';`,
       `export * from './src/shared/xml.ts';`,
       `export { setJpeg2000Wasm, readJpeg2000Header, Jpeg2000Decoder } from './src/webview/jpeg2000.ts';`,
+      `export { setJpegXlWasm, canDecodeJpegXlNatively, JpegXlDecoder } from './src/webview/jpegxl.ts';`,
       `export { DecodePool } from './src/webview/pool.ts';`,
     ].join('\n'),
     resolveDir: root,
@@ -56,10 +57,13 @@ await esbuild.build({
   },
 });
 const lib = await import(pathToFileURL(bundle).href);
-lib.setJpeg2000Wasm(async () => {
-  const wasm = readFileSync(join(root, 'dist', 'webview', 'openjpeg.wasm'));
+/** A decoder's WebAssembly, as the build copies it to dist/webview. */
+const wasmFile = (name) => async () => {
+  const wasm = readFileSync(join(root, 'dist', 'webview', name));
   return wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength);
-});
+};
+lib.setJpeg2000Wasm(wasmFile('openjpeg.wasm'));
+lib.setJpegXlWasm(wasmFile('libjxl.wasm'));
 
 async function openFixture(name) {
   const handle = await open(join(fixtures, name), 'r');
@@ -775,6 +779,91 @@ await test('a broken JPEG 2000 tile is reported, and the next one decodes', () =
   }),
 );
 
+console.log('JPEG XL');
+await test('no JPEG XL decoder of the platform in Node: libjxl decodes', async () => {
+  assert.equal(await lib.canDecodeJpegXlNatively(), false);
+});
+
+for (const [name, tolerance, compression] of [
+  ['jpegxl_rgb.tif', 0, 'JPEG XL'],
+  ['jpegxl_dng.tif', 0, 'JPEG XL (DNG)'],
+  // Lossy: against libjxl's decoding in imagecodecs.
+  ['jpegxl_rgb_lossy.tif', 1, 'JPEG XL'],
+]) {
+  await test(name, () =>
+    withFixture(name, async (tiff) => {
+      assert.equal(tiff.pages[0].info.unsupported, undefined);
+      assert.equal(tiff.pages[0].info.compression, compression);
+      const result = await renderFull(tiff.pages[0]);
+      assertMatchesRgb(result, tolerance, name === 'jpegxl_rgb_lossy.tif' ? name : 'rgb8.tif');
+      return result;
+    }),
+  );
+}
+
+/** Whether every value of the bands of a page is the reference's (bands interleaved in it). */
+async function assertSameRegion(page, ref, bands) {
+  const [h, w] = ref.shape;
+  const region = await lib.readRegion(page, page.images[0], [0, 0, w, h], w, h);
+  let wrong = 0;
+  for (let b = 0; b < bands; b++) {
+    for (let i = 0; i < w * h; i++) if (region.data[b][i] !== ref.data[i * bands + b]) wrong++;
+  }
+  assert.equal(wrong, 0, `${wrong} values differ`);
+}
+
+await test('jpegxl_gray16.tif: 16 bits, lossless', () =>
+  withFixture('jpegxl_gray16.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    const ref = loadNpy('jpegxl_gray16_reference.npy');
+    await assertSameRegion(page, ref, 1);
+    assert.deepEqual(await lib.readPixel(page, 399, 299), [ref.data[299 * 400 + 399]]);
+  }),
+);
+
+await test('jpegxl_planar16.tif: planes of 16 bits in strips, the last one shorter', () =>
+  withFixture('jpegxl_planar16.tif', async (tiff) => {
+    await assertSameRegion(tiff.pages[0], loadNpy('jpegxl_planar16_reference.npy'), 3);
+  }),
+);
+
+await test('jpegxl_gray8_strips.tif', () =>
+  withFixture('jpegxl_gray8_strips.tif', async (tiff) => {
+    const ref = loadNpy('rgb8_reference.npy');
+    const red = { shape: ref.shape.slice(0, 2), data: ref.data.filter((_, i) => i % 3 === 0) };
+    await assertSameRegion(tiff.pages[0], red, 1);
+  }),
+);
+
+await test('JPEG XL that cannot be decoded is said so: floating point, alpha', async () => {
+  await withFixture('jpegxl_float32.tif', async (tiff) => {
+    assert.equal(tiff.pages[0].info.unsupported, 'JPEG XL with floating point samples is not supported.');
+  });
+  await withFixture('jpegxl_rgba.tif', async (tiff) => {
+    assert.equal(tiff.pages[0].info.unsupported, 'JPEG XL with 4 samples per pixel is not supported (grey and RGB are).');
+  });
+});
+
+await test('a broken JPEG XL tile is reported, and the next one decodes', () =>
+  withFixture('jpegxl_rgb.tif', async (tiff) => {
+    tiff.name = 'jpegxl_rgb.tif';
+    const tile = new Uint8Array(await firstTile(tiff));
+    const decoder = new lib.JpegXlDecoder({
+      tileWidth: 128,
+      tileHeight: 128,
+      planarConfiguration: 1,
+      bitsPerSample: [8, 8, 8],
+      samplesPerPixel: 3,
+      sampleFormat: 1,
+    });
+    await assert.rejects(decoder.decode(tile.slice(0, 40).buffer), /JPEG XL/);
+    const broken = tile.slice();
+    broken.fill(0x55, 100, 300);
+    await decoder.decode(broken.buffer).catch(() => undefined); // damaged data: an error or noise
+    assert.deepEqual(Array.from(new Uint8Array(await decoder.decode(tile.buffer)).slice(0, 3)), [0, 0, 0]);
+  }),
+);
+
 await test('aperio_slide.svs: the pyramid, and the thumbnail, label and macro as pages', () =>
   withFixture('aperio_slide.svs', async (tiff) => {
     assert.deepEqual(
@@ -1424,7 +1513,10 @@ async function readAll(name) {
   const out = [];
   try {
     for (const page of tiff.pages) {
-      if (page.info.unsupported) continue;
+      if (page.info.unsupported) {
+        out.push(`unsupported: ${page.info.unsupported}`);
+        continue;
+      }
       const { width, height } = page.info;
       const scale = Math.min(1, 160 / Math.max(width, height));
       const views = [[[0, 0, width, height], Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))]];
@@ -1468,14 +1560,14 @@ await test('every compression decodes the same from what a thread is sent', asyn
       const here = await readAll(name);
       lib.setDecodeThreads(threads);
       const elsewhere = await readAll(name);
-      assert.ok(here.length > 0, `${name}: nothing read`);
+      assert.ok(here.some((v) => !v.startsWith('unsupported: ')) || /^jpegxl_(float32|rgba)\./.test(name), `${name}: nothing read`);
       assert.deepEqual(elsewhere, here, `${name} decodes differently on a thread`);
     }
   } finally {
     lib.setDecodeThreads(undefined);
   }
   // Uncompressed blocks stay: there is nothing to decode. (WebP needs a browser: see the browser tests.)
-  assert.deepEqual([...sent].sort((a, b) => a - b), [2, 3, 4, 5, 7, 8, 32773, 32946, 33003, 33005, 34712, 34887, 50000]);
+  assert.deepEqual([...sent].sort((a, b) => a - b), [2, 3, 4, 5, 7, 8, 32773, 32946, 33003, 33005, 34712, 34887, 50000, 50002, 52546]);
 });
 
 /**

@@ -42,6 +42,8 @@ import {
   type ViewerCommand,
   type ViewerSettings,
   type ViewStats,
+  WASM_FORMATS,
+  type WasmName,
   type WebviewToHost,
   type WorkerToMain,
 } from '../shared/protocol';
@@ -70,7 +72,8 @@ declare function acquireVsCodeApi(): {
 declare global {
   interface Window {
     TIFF_WORKER_URL: string;
-    TIFF_JPEG2000_URL: string;
+    /** Where each decoder's WebAssembly is. */
+    TIFF_WASM_URLS: Record<WasmName, string>;
   }
 }
 
@@ -346,18 +349,20 @@ async function onWorkerMessage(message: WorkerToMain): Promise<void> {
       vscode.postMessage({ type: 'read', id, ranges: message.ranges });
       break;
     }
-    case 'wasm':
+    case 'wasm': {
+      const { name } = message;
       try {
-        const response = await fetch(window.TIFF_JPEG2000_URL);
+        const response = await fetch(window.TIFF_WASM_URLS[name]);
         if (!response.ok) {
           throw new Error(`HTTP ${response.status}`);
         }
         const data = await response.arrayBuffer();
-        postToWorker({ type: 'wasm', data }, [data]);
+        postToWorker({ type: 'wasm', name, data }, [data]);
       } catch (error) {
-        postToWorker({ type: 'wasm', data: null, message: `The JPEG 2000 decoder could not be loaded (${String(error)}).` });
+        postToWorker({ type: 'wasm', name, data: null, message: `The ${WASM_FORMATS[name]} decoder could not be loaded (${String(error)}).` });
       }
       break;
+    }
     case 'opened': {
       info = message.info;
       const pixels = info.pages.reduce((sum, p) => sum + p.levels.reduce((s, l) => s + l.width * l.height, 0), 0);

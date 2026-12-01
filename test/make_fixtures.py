@@ -413,6 +413,31 @@ tifffile.imwrite(path('aperio_33003.tif'), ycc8, photometric='rgb', compression=
                  compressionargs={'mct': False})
 set_compression('aperio_33003.tif', 33003)
 
+# ---------------------------------------------------------------------------
+# JPEG XL (compression 50002, as GDAL writes it): lossless, then lossy with
+# libjxl's decoding as reference. Float, alpha and DNG's code (52546) too.
+lossless = {'lossless': True, 'effort': 3}
+tifffile.imwrite(path('jpegxl_rgb.tif'), rgb8, photometric='rgb', compression='jpegxl', compressionargs=lossless,
+                 tile=(128, 128))
+tifffile.imwrite(path('jpegxl_gray16.tif'), gray16, compression='jpegxl', compressionargs=lossless, tile=(128, 128))
+save_reference('jpegxl_gray16.tif', gray16)
+# Planes of 16 bits, decoded as grey; strips, the last of them shorter.
+rgb16 = (rgb8.astype(np.uint16) * 257 + np.arange(3, dtype=np.uint16))
+tifffile.imwrite(path('jpegxl_planar16.tif'), np.moveaxis(rgb16, -1, 0), photometric='rgb', planarconfig='separate',
+                 compression='jpegxl', compressionargs=lossless, rowsperstrip=64)
+save_reference('jpegxl_planar16.tif', rgb16)
+tifffile.imwrite(path('jpegxl_gray8_strips.tif'), gray8, compression='jpegxl', compressionargs=lossless, rowsperstrip=128)
+tifffile.imwrite(path('jpegxl_rgb_lossy.tif'), rgb8, photometric='rgb', compression='jpegxl',
+                 compressionargs={'distance': 1.0}, tile=(128, 128))
+np.save(path('jpegxl_rgb_lossy_reference.npy'), tifffile.imread(path('jpegxl_rgb_lossy.tif')))
+tifffile.imwrite(path('jpegxl_dng.tif'), rgb8, photometric='rgb', compression='jpegxl', compressionargs=lossless,
+                 tile=(128, 128))
+set_compression('jpegxl_dng.tif', 52546)
+tifffile.imwrite(path('jpegxl_float32.tif'), np.nan_to_num(f32), compression='jpegxl', compressionargs=lossless,
+                 tile=(128, 128))
+tifffile.imwrite(path('jpegxl_rgba.tif'), rgba, photometric='rgb', extrasamples=['unassalpha'], compression='jpegxl',
+                 compressionargs=lossless, tile=(128, 128))
+
 # An Aperio slide: the baseline image, a thumbnail, a reduced level, a label and a macro image.
 # Levels are separate images of the main chain, not marked as reduced. (metadata=None: no
 # second ImageDescription with tifffile's JSON, which readers would take for the description.)

@@ -178,6 +178,12 @@ for (const [name, expected, tolerance = 0] of [
   // JPEG 2000: OpenJPEG's WebAssembly, fetched by the worker.
   ['jpeg2000_rgb.tif', [255, 0, 0]],
   ['aperio_33003.tif', [255, 0, 0], 1],
+  // JPEG XL: 8 bits decoded by the browser, 16 bits by libjxl's WebAssembly.
+  ['jpegxl_rgb.tif', [255, 0, 0]],
+  ['jpegxl_rgb_lossy.tif', [255, 0, 0], 8],
+  ['jpegxl_gray8_strips.tif', [255]],
+  ['jpegxl_gray16.tif', (x, y) => [y * 12 + 3000]],
+  ['jpegxl_planar16.tif', [65535, 1, 2]],
 ]) {
   await test(name, async () => {
     await open(name);
@@ -189,6 +195,33 @@ for (const [name, expected, tolerance = 0] of [
     assertNoLogs();
   });
 }
+
+// Whether this Chrome decodes JPEG XL itself (the 1 × 1 image the viewer tries it with):
+// 8-bit JPEG XL is then decoded by the browser, otherwise by libjxl.
+const jxlProbe = [255, 10, 0, 16, 16, 20, 55, 2, 8, 4, 1, 0, 36, 0, 75, 24, 139, 21, 194, 73, 228, 0, 0];
+const nativeJxl = await browser.evaluate(
+  `createImageBitmap(new Blob([new Uint8Array(${JSON.stringify(jxlProbe)})], { type: 'image/jxl' })).then((b) => b.width === 1, () => false)`,
+);
+await test(`8-bit JPEG XL, decoded by ${nativeJxl ? 'the browser itself' : 'libjxl (this browser does not decode it)'}: every pixel as stored`, async () => {
+  const canvasPixels = () =>
+    browser.evaluate(`(() => {
+      const c = document.getElementById('canvas');
+      return Array.from(c.getContext('2d').getImageData(0, 0, c.width, c.height).data).join(',');
+    })()`);
+  await open('rgb8_tiled_lzw_pred.tif');
+  await stable();
+  const expected = await canvasPixels();
+  await open('jpegxl_rgb.tif');
+  await stable();
+  assert.ok((await canvasPixels()) === expected, 'the canvas differs from the image decoded from LZW');
+  assertNoLogs();
+});
+
+await test('JPEG XL that cannot be shown is said so', async () => {
+  await open('jpegxl_float32.tif');
+  await stable();
+  assert.match(await message(), /JPEG XL with floating point samples is not supported\./);
+});
 
 await test('an Aperio slide: its pyramid, and its other images as pages', async () => {
   await open('aperio_slide.svs');

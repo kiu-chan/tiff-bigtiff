@@ -253,6 +253,12 @@ export interface ViewStats {
   bins: number[][];
 }
 
+/** Decoders built for WebAssembly, loaded when a file needs them: OpenJPEG (JPEG 2000) and libjxl (JPEG XL). */
+export type WasmName = 'openjpeg' | 'libjxl';
+
+/** What each of them decodes, for messages. */
+export const WASM_FORMATS: Record<WasmName, string> = { openjpeg: 'JPEG 2000', libjxl: 'JPEG XL' };
+
 export type MainToWorker =
   /**
    * `script` is the worker's own script, which its decoder threads run; `threads`
@@ -262,8 +268,8 @@ export type MainToWorker =
   /** Decoding on several cores was turned on or off: the decoder threads to use from now on. */
   | { type: 'threads'; count: number }
   | { type: 'readResult'; id: number; data: ArrayBuffer[] }
-  /** The JPEG 2000 decoder's WebAssembly, or why it could not be loaded. */
-  | { type: 'wasm'; data: ArrayBuffer | null; message?: string }
+  /** A decoder's WebAssembly, or why it could not be loaded. */
+  | { type: 'wasm'; name: WasmName; data: ArrayBuffer | null; message?: string }
   | { type: 'readError'; id: number; message: string }
   | {
       /**
@@ -287,11 +293,11 @@ export type MainToWorker =
 export type WorkerToMain =
   | { type: 'read'; id: number; ranges: ByteRange[] }
   /**
-   * Asks for the JPEG 2000 decoder's WebAssembly, the first time a file needs it.
-   * The page fetches it: VS Code serves webview resources through a service
-   * worker, which does not answer the decoder worker's own requests.
+   * Asks for a decoder's WebAssembly, the first time a file needs it. The page
+   * fetches it: VS Code serves webview resources through a service worker,
+   * which does not answer the decoder worker's own requests.
    */
-  | { type: 'wasm' }
+  | { type: 'wasm'; name: WasmName }
   | { type: 'opened'; info: FileInfo }
   | { type: 'openError'; message: string }
   | { type: 'progress'; generation: number; id: string; done: number; total: number }

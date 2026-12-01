@@ -55,9 +55,10 @@ const builds = [
   },
 ];
 
-// The JPEG 2000 decoder's WebAssembly, fetched by the worker when a file needs it.
+// The JPEG 2000 and JPEG XL decoders' WebAssembly, fetched by the worker when a file needs it.
 mkdirSync('dist/webview', { recursive: true });
 copyFileSync('node_modules/@cornerstonejs/codec-openjpeg/dist/openjpegwasm_decode.wasm', 'dist/webview/openjpeg.wasm');
+copyFileSync('node_modules/@cornerstonejs/codec-libjxl/dist/jpegxlwasm_decode.wasm', 'dist/webview/libjxl.wasm');
 
 if (watch) {
   for (const options of builds) {

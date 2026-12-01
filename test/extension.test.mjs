@@ -220,7 +220,8 @@ for (const [bundle, node] of [
     const contributed = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).contributes.commands.map((c) => c.command);
     assert.deepEqual([...log.commands.keys()].sort(), contributed.sort());
     assert.match(panel.webview.html, /Content-Security-Policy/);
-    assert.match(panel.webview.html, /TIFF_JPEG2000_URL/);
+    // Where the decoders' WebAssembly is, for the page to fetch.
+    assert.match(panel.webview.html, /TIFF_WASM_URLS = \{"openjpeg":"[^"]*openjpeg\.wasm","libjxl":"[^"]*libjxl\.wasm"\}/);
   });
 
   await test('sends the file size and the settings, checked', async () => {

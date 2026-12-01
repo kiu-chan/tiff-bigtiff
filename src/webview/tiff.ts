@@ -23,6 +23,7 @@ import { latLonConversion, type GeoKeys } from './crs';
 import { DeflateDecoder } from './deflate';
 import { canDecodeJpegScaled, JpegDecoder, usesNativeJpeg } from './jpeg';
 import { Jpeg2000Decoder } from './jpeg2000';
+import { describeUnsupportedJpegXl, JPEGXL_COMPRESSIONS, JpegXlDecoder } from './jpegxl';
 import { LzwDecoder } from './lzw';
 import type { MessageSource } from './messageSource';
 
@@ -93,10 +94,13 @@ const COMPRESSION_NAMES: Record<number, string> = {
   50000: 'Zstandard',
   50001: 'WebP',
   50002: 'JPEG XL',
+  52546: 'JPEG XL (DNG)',
 };
 /** JPEG 2000 in its TIFF variants (decoded with OpenJPEG, see jpeg2000.ts). */
 const JPEG2000_COMPRESSIONS = new Set([33003, 33004, 33005, 34712]);
-const SUPPORTED_COMPRESSIONS = new Set([1, 2, 3, 4, 5, 7, 8, 32946, 32773, 34887, 50000, 50001, ...JPEG2000_COMPRESSIONS]);
+const SUPPORTED_COMPRESSIONS = new Set([
+  1, 2, 3, 4, 5, 7, 8, 32946, 32773, 34887, 50000, 50001, ...JPEG2000_COMPRESSIONS, ...JPEGXL_COMPRESSIONS,
+]);
 
 const PHOTOMETRIC_NAMES: Record<number, string> = {
   0: 'WhiteIsZero',
@@ -243,10 +247,15 @@ export function registerDecoders(): void {
     );
   }
 
-  for (const compression of JPEG2000_COMPRESSIONS) {
+  // JPEG 2000 and JPEG XL: decoders told the size and samples of a block.
+  const blockDecoders = [
+    ...[...JPEG2000_COMPRESSIONS].map((code) => [code, Jpeg2000Decoder] as const),
+    ...[...JPEGXL_COMPRESSIONS].map((code) => [code, JpegXlDecoder] as const),
+  ];
+  for (const [compression, decoder] of blockDecoders) {
     addDecoder(
       compression,
-      async () => Jpeg2000Decoder as never,
+      async () => decoder as never,
       async (fd) => {
         const value = async (id: number) => (fd.hasTag(id) ? fd.loadValue(id) : undefined);
         const tiled = fd.hasTag(Tag.TileWidth);
@@ -831,6 +840,8 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
     info.unsupported = `${compressionName} compression is not supported.`;
   } else if (unsupportedSamples) {
     info.unsupported = unsupportedSamples;
+  } else if (JPEGXL_COMPRESSIONS.has(compression)) {
+    info.unsupported = describeUnsupportedJpegXl(format, bitsPerSample[0], image.planarConfiguration === 2 ? 1 : spp);
   } else if (photometric === 6 && compression !== 7 && fd.hasTag(530)) {
     const subsampling = toArray(await tagValue(image, 530));
     if (subsampling.some((v) => v !== 1)) {
@@ -1389,9 +1400,14 @@ function layoutOf(image: GeoTIFFImage): Promise<SampleLayout[]> {
       const unpacked = formats[0] === 1 && bits[0] % 8 !== 0 && bits[0] < 32;
       const sizes = bits.map((b) => (unpacked ? (bits[0] <= 8 ? 1 : bits[0] <= 16 ? 2 : 4) : b / 8));
       // Decoding leaves these in the platform's byte order: unpacked values, LERC, JPEG 2000,
-      // the floating point predictor, and horizontal differencing (see decoderSpec).
+      // JPEG XL, the floating point predictor, and horizontal differencing (see decoderSpec).
       const hostOrder =
-        unpacked || compression === LERC || JPEG2000_COMPRESSIONS.has(compression) || predictor === 3 || (predictor === 2 && sizes[0] > 1);
+        unpacked ||
+        compression === LERC ||
+        JPEG2000_COMPRESSIONS.has(compression) ||
+        JPEGXL_COMPRESSIONS.has(compression) ||
+        predictor === 3 ||
+        (predictor === 2 && sizes[0] > 1);
       const littleEndian = hostOrder ? PLATFORM_LITTLE_ENDIAN : image.littleEndian;
       const planar = image.planarConfiguration === 2;
       const pixelBytes = sizes.reduce((sum, size) => sum + size, 0);

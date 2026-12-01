@@ -1,6 +1,7 @@
 import { effectiveTone, isAdjustable, viewRanges } from '../shared/display';
 import { MAX_TEXT_LENGTH, type ByteRange, type DisplaySpec, type MainToWorker, type TileSpec, type ViewStats, type WorkerToMain } from '../shared/protocol';
 import { setJpeg2000Wasm } from './jpeg2000';
+import { setJpegXlWasm } from './jpegxl';
 import { MessageSource } from './messageSource';
 import { DecodePool, isDecoderThread, serveDecoding } from './pool';
 import {
@@ -27,6 +28,7 @@ import {
   type Overview,
   type RegionResult,
 } from './tiff';
+import { WasmRequests } from './wasm';
 
 const scope = self as unknown as {
   postMessage(message: WorkerToMain, transfer?: Transferable[]): void;
@@ -59,26 +61,8 @@ function requestBytes(ranges: ByteRange[]): Promise<ArrayBuffer[]> {
 let source: MessageSource | undefined;
 let opened: Promise<OpenedTiff> | undefined;
 
-/** Waiting for the JPEG 2000 decoder's WebAssembly, which the page fetches. */
-let wasmWaiters: { resolve: (data: ArrayBuffer) => void; reject: (error: Error) => void }[] = [];
-let wasm: Promise<ArrayBuffer> | undefined;
-
-/** The JPEG 2000 decoder's WebAssembly, asked of the page once (and again if that failed), for this worker and its threads. */
-function jpeg2000Wasm(): Promise<ArrayBuffer> {
-  if (!wasm) {
-    const pending = new Promise<ArrayBuffer>((resolve, reject) => {
-      wasmWaiters.push({ resolve, reject });
-      if (wasmWaiters.length === 1) {
-        post({ type: 'wasm' });
-      }
-    });
-    pending.catch(() => {
-      if (wasm === pending) wasm = undefined;
-    });
-    wasm = pending;
-  }
-  return wasm;
-}
+/** The decoders' WebAssembly, asked of the page once each (and again if that failed), for this worker and its threads. */
+const wasm = new WasmRequests((name) => post({ type: 'wasm', name }), true);
 
 /** Decoder threads (see pool.ts), while decoding on several cores is on. */
 let pool: DecodePool | undefined;
@@ -91,7 +75,7 @@ function setThreads(count: number): void {
     return;
   }
   pool?.close();
-  pool = count > 0 && script ? new DecodePool(script, count, jpeg2000Wasm) : undefined;
+  pool = count > 0 && script ? new DecodePool(script, count, (name) => wasm.get(name)) : undefined;
   setDecodeThreads(pool);
 }
 
@@ -590,7 +574,8 @@ async function handleText(message: Extract<MainToWorker, { type: 'text' }>): Pro
 function onMessage(message: MainToWorker): void {
   switch (message.type) {
     case 'open': {
-      setJpeg2000Wasm(jpeg2000Wasm);
+      setJpeg2000Wasm(() => wasm.get('openjpeg'));
+      setJpegXlWasm(() => wasm.get('libjxl'));
       script = message.script;
       setThreads(message.threads);
       source = new MessageSource(message.fileSize, requestBytes);
@@ -601,15 +586,9 @@ function onMessage(message: MainToWorker): void {
       );
       break;
     }
-    case 'wasm': {
-      const waiters = wasmWaiters;
-      wasmWaiters = [];
-      for (const waiter of waiters) {
-        if (message.data) waiter.resolve(message.data);
-        else waiter.reject(new Error(message.message ?? 'The JPEG 2000 decoder could not be loaded.'));
-      }
+    case 'wasm':
+      wasm.answer(message.name, message.data, message.message);
       break;
-    }
     case 'readResult':
       pendingReads.get(message.id)?.resolve(message.data);
       pendingReads.delete(message.id);

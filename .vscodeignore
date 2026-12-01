@@ -4,6 +4,7 @@
 !dist/webview/main.js
 !dist/webview/worker.js
 !dist/webview/openjpeg.wasm
+!dist/webview/libjxl.wasm
 !media/**
 !images/icon.png
 !package.json

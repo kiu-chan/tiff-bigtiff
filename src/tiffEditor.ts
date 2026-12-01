@@ -371,7 +371,10 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
   </div>
   <script nonce="${nonce}">
     window.TIFF_WORKER_URL = ${JSON.stringify(asset('dist', 'webview', 'worker.js').toString())};
-    window.TIFF_JPEG2000_URL = ${JSON.stringify(asset('dist', 'webview', 'openjpeg.wasm').toString())};
+    window.TIFF_WASM_URLS = ${JSON.stringify({
+      openjpeg: asset('dist', 'webview', 'openjpeg.wasm').toString(),
+      libjxl: asset('dist', 'webview', 'libjxl.wasm').toString(),
+    })};
   </script>
   <script nonce="${nonce}" src="${asset('dist', 'webview', 'main.js')}"></script>
 </body>

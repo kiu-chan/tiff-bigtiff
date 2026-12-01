@@ -14,7 +14,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 - **Fast decoding**: compressed tiles are decoded, and averaged for zoomed-out views, on several processor cores at once (up to four). JPEG tiles are decoded by the browser's native decoder, in parallel, and at 1/2, 1/4 or 1/8 size when that is all the zoom needs; JPEG 2000 tiles at reduced size too. Deflate is inflated by the browser's zlib, and LZW and predictors by decoders of this extension, many times faster than the JavaScript ones of geotiff.js.
 - **Pyramids / overviews**, as reduced-resolution images (e.g. Cloud Optimized GeoTIFF), in SubIFDs (e.g. OME-TIFF), or as the levels of an Aperio slide (SVS): the smallest level that is sharp enough is used automatically. A slide's thumbnail, label and macro images are pages of their own.
 - **Multi-page** files: switch pages from the toolbar or with <kbd>PageUp</kbd> / <kbd>PageDown</kbd>.
-- **Compression**: none, LZW, Deflate, JPEG, JPEG 2000 (including Aperio's), PackBits, Zstandard, WebP, LERC, and CCITT fax (modified Huffman RLE, Group 3, Group 4).
+- **Compression**: none, LZW, Deflate, JPEG, JPEG 2000 (including Aperio's), JPEG XL (grey and RGB, 8 and 16 bits, as GDAL writes it, and DNG's), PackBits, Zstandard, WebP, LERC, and CCITT fax (modified Huffman RLE, Group 3, Group 4).
 - **Pixel formats**: unsigned integers of 1 to 32 or 64 bits, signed integers of 8, 16, 24, 32 or 64 bits, 16/32/64-bit floating point; either byte order, tiled or striped, chunky or planar.
 - **Colour models**: grayscale (WhiteIsZero / BlackIsZero), RGB, palette, CMYK, YCbCr, CIE L\*a\*b\*, with alpha (associated or unassociated).
 - **High bit depth and float data** are contrast-stretched: *min–max*, *2%–98%*, the *full range* of the data type, or a *custom* range. NaN and GDAL NoData pixels, and those a transparency mask masks (GDAL's internal masks, as in Cloud Optimized GeoTIFFs), are shown as transparent and left out of the statistics.
@@ -65,7 +65,7 @@ This viewer is registered as the default editor for TIFF files. To open a file w
 
 ## Limitations
 
-- Not supported: old-style JPEG (compression 6), LZMA, JPEG XL, uncompressed chroma-subsampled YCbCr, and JPEG 2000 with other than 1 or 3 components.
+- Not supported: old-style JPEG (compression 6), LZMA, uncompressed chroma-subsampled YCbCr, JPEG 2000 with other than 1 or 3 components, and JPEG XL with floating point samples, an alpha channel or other than 1 or 3 samples per pixel.
 - Whole-slide formats whose levels are separate images without a mark (other than Aperio SVS), such as Hamamatsu NDPI, show each level as a page.
 - A sharp whole-image view of a huge image without pyramid levels needs every tile of the file, so zoomed all the way out it sharpens over a while (about 2 minutes for a 52-gigapixel, 9 GB slide); a rough overview is shown meanwhile. Zooming in only reads the area in view.
 - In VS Code for the Web, files are read whole (it cannot read part of a file), so files larger than the browser's memory do not open there.
@@ -106,7 +106,8 @@ Set the version in `package.json` and write its section in `CHANGELOG.md`, then 
 - `src/webview/ccitt.ts`: CCITT T.4 / T.6 fax decoder.
 - `src/webview/jpeg.ts`: JPEG tile decoding with the browser's native decoder, optionally at reduced size (geotiff.js' decoder as fallback).
 - `src/webview/jpeg2000.ts`: JPEG 2000 tile decoding with OpenJPEG (WebAssembly, `dist/webview/openjpeg.wasm`), optionally at reduced size.
+- `src/webview/jpegxl.ts`: JPEG XL tile decoding, by the browser for 8 bits when it can, otherwise with libjxl (WebAssembly, `dist/webview/libjxl.wasm`). Both WebAssembly modules are fetched by the page when a file needs them (`wasm.ts`).
 
 ## License
 
-[MIT](LICENSE). Bundles [geotiff.js](https://github.com/geotiffjs/geotiff.js) (MIT) and [OpenJPEG](https://github.com/uclouvain/openjpeg) (BSD 2-clause, built for WebAssembly by [Cornerstone](https://github.com/cornerstonejs/codecs), MIT). The viridis, magma, inferno and plasma colour maps are by Nathaniel J. Smith, Stéfan van der Walt and Eric Firing (CC0); turbo is by Anton Mikhailov, © Google LLC (Apache License 2.0), in the approximation of [d3-scale-chromatic](https://github.com/d3/d3-scale-chromatic). The parameters of coordinate reference systems come from the [EPSG Geodetic Parameter Dataset](https://epsg.org), owned by IOGP. The licenses of all bundled code, and the terms of that data, are in [ThirdPartyNotices.txt](ThirdPartyNotices.txt).
+[MIT](LICENSE). Bundles [geotiff.js](https://github.com/geotiffjs/geotiff.js) (MIT), [OpenJPEG](https://github.com/uclouvain/openjpeg) (BSD 2-clause) and [libjxl](https://github.com/libjxl/libjxl) (BSD 3-clause, with Brotli, Highway and skcms), the last two built for WebAssembly by [Cornerstone](https://github.com/cornerstonejs/codecs) (MIT). The viridis, magma, inferno and plasma colour maps are by Nathaniel J. Smith, Stéfan van der Walt and Eric Firing (CC0); turbo is by Anton Mikhailov, © Google LLC (Apache License 2.0), in the approximation of [d3-scale-chromatic](https://github.com/d3/d3-scale-chromatic). The parameters of coordinate reference systems come from the [EPSG Geodetic Parameter Dataset](https://epsg.org), owned by IOGP. The licenses of all bundled code, and the terms of that data, are in [ThirdPartyNotices.txt](ThirdPartyNotices.txt).

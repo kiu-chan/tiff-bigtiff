@@ -1,7 +1,7 @@
 {
   "name": "tiff-bigtiff",
   "displayName": "TIFF/BigTIFF",
-  "description": "View TIFF and BigTIFF images in VS Code: huge, tiled and pyramidal files (COG, OME-TIFF, Aperio SVS), 1–64-bit and float data, bands and colour maps, histograms, GeoTIFF coordinates, and LZW / Deflate / JPEG / JPEG 2000 / ZSTD / WebP / LERC / PackBits / CCITT fax compression.",
+  "description": "View TIFF and BigTIFF images in VS Code: huge, tiled and pyramidal files (COG, OME-TIFF, Aperio SVS), 1–64-bit and float data, bands and colour maps, histograms, GeoTIFF coordinates, and LZW / Deflate / JPEG / JPEG 2000 / JPEG XL / ZSTD / WebP / LERC / PackBits / CCITT fax compression.",
   "version": "0.3.0",
   "publisher": "monlycute",
   "author": {
@@ -34,6 +34,7 @@
     "ome-tiff",
     "svs",
     "jpeg2000",
+    "jpeg-xl",
     "microscopy",
     "gis",
     "image",
@@ -237,6 +238,7 @@
     "notices": "node scripts/third-party-notices.mjs"
   },
   "devDependencies": {
+    "@cornerstonejs/codec-libjxl": "1.2.0",
     "@cornerstonejs/codec-openjpeg": "1.3.6",
     "@types/node": "^20.19.43",
     "@types/vscode": "~1.85.0",
