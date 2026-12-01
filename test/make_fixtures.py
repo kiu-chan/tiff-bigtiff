@@ -249,6 +249,29 @@ with tifffile.TiffWriter(path('subifd_pyramid.tif'), bigtiff=True) as tw:
     for f in (2, 4, 8):
         tw.write(sub[::f, ::f], tile=(256, 256), compression='zlib', subfiletype=1)
 
+
+# Transparency masks as GDAL writes them in a COG: the image, its mask
+# (NewSubfileType 4), then each pyramid level followed by its mask (5).
+def gdal_masked(name, data, photometric):
+    valid = np.zeros(data.shape[:2], bool)
+    valid[:, :data.shape[1] // 2] = True
+    with tifffile.TiffWriter(path(name)) as tw:
+        tw.write(data, photometric=photometric, tile=(256, 256), compression='zlib', subfiletype=0)
+        tw.write(valid, photometric='minisblack', tile=(256, 256), compression='zlib', subfiletype=4)
+        for f in (2, 4):
+            tw.write(data[::f, ::f], photometric=photometric, tile=(256, 256), compression='zlib', subfiletype=1)
+            tw.write(valid[::f, ::f], photometric='minisblack', tile=(256, 256), compression='zlib', subfiletype=5)
+
+
+masked = (100 + np.add.outer(np.arange(1024), np.arange(1024)) % 50).astype(np.uint8)
+gdal_masked('mask_gdal_gray.tif', masked, 'minisblack')
+gdal_masked('mask_gdal_rgb.tif', np.stack([masked, masked, masked], -1), 'rgb')
+tifffile.imwrite(path('mask_only.tif'), np.eye(64, dtype=bool), photometric='minisblack', subfiletype=4)
+# A reduced image of another bit depth is not a pyramid level of the page before it.
+with tifffile.TiffWriter(path('reduced_other_bits.tif')) as tw:
+    tw.write(np.full((512, 512), 40000, np.uint16), subfiletype=0)
+    tw.write(np.full((256, 256), 200, np.uint8), subfiletype=1)
+
 # ---------------------------------------------------------------------------
 # Display: bands, contrast, colour maps.
 

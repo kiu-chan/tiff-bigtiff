@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- GeoTIFFs with internal transparency masks, as GDAL writes them in Cloud Optimized GeoTIFFs: zoomed out, a single-band image showed the mask of a pyramid level instead of the image, and in other images the masks of pyramid levels showed as extra pages. Masks are now kept apart from the images and their levels.
+- A reduced-resolution image of another bit depth or sample format than the image before it is shown as a page of its own, not used as a pyramid level, where its values were shown on the wrong scale.
+
 ## 0.2.0
 
 - Big-endian files compressed with a predictor (16- and 32-bit integers, floating point) are decoded correctly; they showed noise.

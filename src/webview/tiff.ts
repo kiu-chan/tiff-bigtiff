@@ -290,6 +290,11 @@ export interface Page {
   noDataSample: number | null;
   /** NoData as region results hold it: they are float32, unless 8- or 16-bit unsigned. */
   noDataValue: number | null;
+  /**
+   * The page's transparency mask (NewSubfileType 4, as GDAL writes them), full
+   * size first, then its reduced levels. Not shown yet.
+   */
+  mask?: GeoTIFFImage[];
 }
 
 export interface OpenedTiff {
@@ -334,7 +339,8 @@ export async function openTiff(source: MessageSource): Promise<OpenedTiff> {
   const ifdCount = await tiff.getImageCount();
 
   const pages: Page[] = [];
-  const masks: Page[] = [];
+  /** Masks that belong to no page: shown as pages if the file holds nothing else. */
+  const strayMasks: { image: GeoTIFFImage; ifd: number; reduced: boolean }[] = [];
   let aperio = false;
   for (let ifd = 0; ifd < ifdCount; ifd++) {
     const image = await tiff.getImage(ifd);
@@ -354,26 +360,19 @@ export async function openTiff(source: MessageSource): Promise<OpenedTiff> {
       }
       continue;
     }
-    const last = pages[pages.length - 1];
-    const isReduced = (subfileType & 1) !== 0;
-    if (
-      isReduced &&
-      last &&
-      image.getWidth() < last.info.width &&
-      image.getSamplesPerPixel() === last.images[0].getSamplesPerPixel()
-    ) {
-      last.images.push(image);
+    const reduced = (subfileType & 1) !== 0;
+    if ((subfileType & 4) !== 0) {
+      if (!attachMask(pages, image, reduced)) {
+        strayMasks.push({ image, ifd, reduced });
+      }
       continue;
     }
-    const page = await describePage(image, ifd);
-    if ((subfileType & 4) !== 0 && !isReduced) {
-      masks.push(page);
-    } else {
-      pages.push(page);
-    }
+    await addImage(pages, image, ifd, reduced);
   }
   if (pages.length === 0) {
-    pages.push(...masks);
+    for (const { image, ifd, reduced } of strayMasks) {
+      await addImage(pages, image, ifd, reduced);
+    }
   }
 
   // Pages at once, so that the reads of their SubIFDs and strip tables go
@@ -382,6 +381,7 @@ export async function openTiff(source: MessageSource): Promise<OpenedTiff> {
     pages.map(async (page) => {
       page.images.push(...(await subIfdLevels(tiff, page)));
       page.images.sort((a, b) => b.getWidth() - a.getWidth());
+      page.mask?.sort((a, b) => b.getWidth() - a.getWidth());
       for (const image of page.images) {
         await chopStrips(image);
       }
@@ -413,6 +413,41 @@ export async function openTiff(source: MessageSource): Promise<OpenedTiff> {
 }
 
 /**
+ * Adds an image of the main IFD chain: as a pyramid level of the last page if it
+ * is marked as reduced and is a smaller version of it, else as a page.
+ */
+async function addImage(pages: Page[], image: GeoTIFFImage, ifd: number, reduced: boolean): Promise<void> {
+  const last = pages[pages.length - 1];
+  if (reduced && last && isReducedVersion(last.images[0], image, true)) {
+    last.images.push(image);
+  } else {
+    pages.push(await describePage(image, ifd));
+  }
+}
+
+/**
+ * Adds a transparency mask (NewSubfileType 4) to the page it belongs to: a full
+ * one to the latest page of its size that has none, a reduced one (5) to the
+ * latest page whose mask it is a smaller version of. GDAL writes each mask after
+ * the image or pyramid level it masks. Whether a page was found.
+ */
+function attachMask(pages: Page[], image: GeoTIFFImage, reduced: boolean): boolean {
+  for (let i = pages.length - 1; i >= 0; i--) {
+    const page = pages[i];
+    const full = page.images[0];
+    if (reduced ? page.mask && isReducedVersion(page.mask[0], image, true) : !page.mask && sameSize(full, image)) {
+      (page.mask ??= []).push(image);
+      return true;
+    }
+  }
+  return false;
+}
+
+function sameSize(a: GeoTIFFImage, b: GeoTIFFImage): boolean {
+  return a.getWidth() === b.getWidth() && a.getHeight() === b.getHeight();
+}
+
+/**
  * Reduced-resolution versions of a page stored in its SubIFDs (tag 330), as
  * OME-TIFF and other writers store pyramids, rather than in the main IFD chain.
  */
@@ -441,10 +476,11 @@ async function subIfdLevels(tiff: GeoTIFF, page: Page): Promise<GeoTIFFImage[]> 
   const levels: GeoTIFFImage[] = [];
   for (const image of candidates) {
     if (!image) continue;
-    // SubIFDs can also hold other things (thumbnails, raw data): keep smaller
-    // versions of the same samples, marked as reduced or with the same shape.
-    const reduced = (Number((await tagValue(image, Tag.NewSubfileType)) ?? 0) & 1) !== 0;
-    if (isReducedVersion(full, image, reduced)) {
+    // SubIFDs can also hold other things (thumbnails, raw data, masks): keep
+    // smaller versions of the same samples, marked as reduced or with the same shape.
+    const subfileType = Number((await tagValue(image, Tag.NewSubfileType)) ?? 0);
+    const reduced = (subfileType & 1) !== 0;
+    if ((subfileType & 4) === 0 && isReducedVersion(full, image, reduced)) {
       levels.push(image);
     }
   }
@@ -457,7 +493,11 @@ function isReducedVersion(full: GeoTIFFImage, image: GeoTIFFImage, anyShape = fa
     image.getSamplesPerPixel() === full.getSamplesPerPixel() &&
     image.getBitsPerSample(0) === full.getBitsPerSample(0) &&
     image.getSampleFormat(0) === full.getSampleFormat(0);
-  const smaller = image.getWidth() < full.getWidth() && image.getHeight() < full.getHeight();
+  // Smaller in one direction at least: the levels of an image one pixel high are one pixel high.
+  const smaller =
+    image.getWidth() <= full.getWidth() &&
+    image.getHeight() <= full.getHeight() &&
+    image.getWidth() * image.getHeight() < full.getWidth() * full.getHeight();
   const sameShape =
     Math.abs(image.getWidth() / full.getWidth() - image.getHeight() / full.getHeight()) <
     0.02 + 2 / Math.min(image.getWidth(), image.getHeight());

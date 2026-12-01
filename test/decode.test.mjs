@@ -529,6 +529,48 @@ await test('subifd_pyramid.tif uses the levels in its SubIFDs', () =>
   }),
 );
 
+for (const name of ['mask_gdal_gray.tif', 'mask_gdal_rgb.tif']) {
+  await test(`${name}: masks are kept apart from the pages and their pyramid levels`, () =>
+    withFixture(name, async (tiff) => {
+      assert.equal(tiff.pages.length, 1, 'masks are not pages');
+      const page = tiff.pages[0];
+      assert.deepEqual(
+        page.info.levels.map((l) => l.width),
+        [1024, 512, 256],
+      );
+      assert.deepEqual(
+        page.mask.map((image) => image.getWidth()),
+        [1024, 512, 256],
+      );
+      // Zoomed out, the view comes from the image's smallest level, not from its mask.
+      const preview = await render(page, [0, 0, 1024, 1024], 256, 256, 'full');
+      assert.equal(preview.image, page.images[2]);
+      for (const [x, y] of [[10, 10], [200, 100]]) {
+        const value = 100 + ((x * 4 + y * 4) % 50);
+        assert.deepEqual(pixel(preview, x, y), [value, value, value, 255], `pixel ${x}, ${y}`);
+      }
+      return preview;
+    }),
+  );
+}
+
+await test('mask_only.tif: a file of masks alone shows them', () =>
+  withFixture('mask_only.tif', async (tiff) => {
+    assert.equal(tiff.pages.length, 1);
+    assert.equal(tiff.pages[0].info.photometric, 'Transparency mask');
+    assert.equal(tiff.pages[0].mask, undefined);
+  }),
+);
+
+await test('reduced_other_bits.tif: a reduced image of another bit depth is a page of its own', () =>
+  withFixture('reduced_other_bits.tif', async (tiff) => {
+    assert.deepEqual(
+      tiff.pages.map((p) => [p.info.width, p.info.bitsPerSample[0], p.info.levels.length]),
+      [[512, 16, 1], [256, 8, 1]],
+    );
+  }),
+);
+
 console.log('JPEG 2000');
 for (const [name, tolerance] of [
   ['jpeg2000_rgb.tif', 0],
