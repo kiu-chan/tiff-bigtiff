@@ -108,7 +108,7 @@ select[hidden] {
   border-color: var(--vscode-inputValidation-errorBorder, #be1100);
 }
 
-#adjust input {
+#adjust .range input {
   width: 8em;
   height: 24px;
   padding: 0 4px;
@@ -205,6 +205,109 @@ select[hidden] {
 
 #adjust {
   width: 300px;
+}
+
+#channelsSection[hidden],
+#histogramSection[hidden] {
+  display: none;
+}
+
+#channels {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+#channels .channel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 3px;
+}
+
+#channels .channel.selected {
+  background: var(--vscode-list-inactiveSelectionBackground, rgba(128, 128, 128, 0.2));
+}
+
+#channels input[type='checkbox'] {
+  margin: 0;
+  accent-color: var(--vscode-checkbox-background, auto);
+}
+
+.swatch {
+  min-width: 0;
+  width: 22px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.6));
+  border-radius: 2px;
+}
+
+#channels .channel-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  border: none;
+  background: none;
+  color: inherit;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#channels .channel.selected .channel-name {
+  font-weight: 600;
+}
+
+#channels .channel-name:hover {
+  background: none;
+  text-decoration: underline;
+}
+
+#colourPicker {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.5)));
+  border-radius: 4px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
+}
+
+#colourSwatches {
+  display: grid;
+  grid-template-columns: repeat(6, 22px);
+  gap: 4px;
+}
+
+#colourSwatches .swatch[aria-pressed='true'] {
+  outline: 2px solid var(--vscode-focusBorder);
+  outline-offset: 1px;
+}
+
+#colourPicker label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+#colourHex {
+  width: 7em;
+  height: 24px;
+  padding: 0 4px;
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 2px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+}
+
+#colourHex[aria-invalid='true'] {
+  border-color: var(--vscode-inputValidation-errorBorder, #be1100);
 }
 
 #histogram {

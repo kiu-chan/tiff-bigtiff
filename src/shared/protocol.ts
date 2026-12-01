@@ -22,6 +22,15 @@ export type PixelWindow = [number, number, number, number];
 /** How sample values are mapped to brightness: from their statistics, the data type's range, or a range of the user's. */
 export type ToneMode = 'minmax' | 'percentile' | 'full' | 'custom';
 
+/** A channel shown in a colour of its own, added to the others' (as fluorescence images are shown). */
+export interface ChannelSpec {
+  sample: number;
+  /** Its colour at full brightness: red, green and blue, 0 to 255. */
+  color: [number, number, number];
+  /** The values shown from black to its full colour; null: by the contrast mode, from its statistics. */
+  range: [number, number] | null;
+}
+
 /** How a page is shown. */
 export interface DisplaySpec {
   /**
@@ -29,6 +38,8 @@ export interface DisplaySpec {
    * grey or a colour map), [red, green, blue] for a colour composite.
    */
   bands: number[];
+  /** Channels shown each in its colour, added together, instead of `bands` (only those shown: maybe none). */
+  channels?: ChannelSpec[];
   tone: ToneMode;
   /** The values shown as black and white (the ends of the colour map) when `tone` is 'custom'. */
   range: [number, number] | null;

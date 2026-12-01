@@ -20,6 +20,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 - **High bit depth and float data** are contrast-stretched: *min–max*, *2%–98%*, the *full range* of the data type, or a *custom* range. NaN and GDAL NoData pixels, and those a transparency mask masks (GDAL's internal masks, as in Cloud Optimized GeoTIFFs), are shown as transparent and left out of the statistics.
 - **Histogram** of the values shown, with their statistics: drag across it, or type a minimum and maximum, to choose the values shown from black to white.
 - **Bands**: show any band of a multi-band image (satellite imagery, fluorescence channels…) on its own, or three bands as an RGB composite.
+- **Channels**: show the channels of a multi-channel image as fluorescence microscopy does, each in a colour of its own and added together. Each can be shown or hidden, given another colour, and its own range from black to its full colour, on its own histogram.
 - **Colour maps** for single-band images: viridis, magma, inferno, plasma, turbo, inverted grey, and red, green, blue, cyan, magenta or yellow.
 - **Pixel readout**: the status bar shows the coordinates and the raw sample values under the cursor. Right-click to copy the value or the coordinates; <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>C</kbd> copies the values.
 - **GeoTIFF**: the map coordinates under the cursor, with their latitude and longitude; the coordinate system, projection, pixel size and corner in the info panel. Latitude and longitude are known for geographic coordinates and for the common projections (Transverse Mercator and UTM, Lambert Conformal Conic, Albers, Lambert Azimuthal Equal Area, Polar and Oblique Stereographic, Mercator, Hotine Oblique Mercator), whether the file gives its coordinate system as an EPSG code (5,500 of them are known) or by its parameters. They are given on WGS 84, converted from the file's datum where a conversion is known (e.g. VN-2000, OSGB36, DHDN); otherwise on the file's own datum, which the status bar names.
@@ -42,6 +43,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 | Actual size (100%) | **1:1** | <kbd>1</kbd> |
 | Next / previous page | Page selector | <kbd>PageDown</kbd> / <kbd>PageUp</kbd>, <kbd>]</kbd> / <kbd>[</kbd> |
 | Bands, colour map, contrast | **Bands**, **Colours**, **Contrast** | |
+| Channels: shown or hidden, colours, ranges | **Bands** › **Channels**, then the **Channels** panel | <kbd>H</kbd> |
 | Histogram and contrast range | **Histogram**, drag across the histogram | <kbd>H</kbd> |
 | Info panel | **Info** | <kbd>I</kbd> |
 | A text tag whole (XML, HTML, long text), and searching it | **View** in the info panel | <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd> (search), <kbd>Enter</kbd> (next match), <kbd>Esc</kbd> (close) |
@@ -98,7 +100,7 @@ Set the version in `package.json` and write its section in `CHANGELOG.md`, then 
 - `src/webview/worker.ts`: a Web Worker that parses and decodes the TIFF with [geotiff.js](https://github.com/geotiffjs/geotiff.js), using a block-cached byte-range source (`messageSource.ts`).
 - `src/webview/tiff.ts`: page/pyramid discovery, chunked region reading with box-filter or nearest-neighbour downsampling, statistics, colour conversion, and georeferencing.
 - `src/webview/pool.ts`: decoder threads: workers that the worker starts from its own script, which decode compressed tiles on other cores (the bands of a tile together, where bands are stored in separate planes), and sum them for the region being read, while it reads the file and adds up the sums.
-- `src/shared/display.ts`, `colormaps.ts`, `geo.ts`: what a page looks like with a choice of bands, contrast and colour map; colour maps; map coordinates.
+- `src/shared/display.ts`, `colormaps.ts`, `geo.ts`: what a page looks like with a choice of bands or channels, contrast and colour map; colour maps; map coordinates.
 - `src/shared/projections.ts`: map projections back to latitude and longitude (the formulas of IOGP's Guidance Note 7-2), and Helmert transformations to WGS 84.
 - `src/webview/crs.ts`: the coordinate system of a GeoTIFF, from its GeoKeys or its EPSG code, looked up in `epsg-data.ts`. That table is written by `scripts/epsg_table.py` from the EPSG dataset in PROJ (`pip install pyproj`).
 - `src/shared/xml.ts`: a lenient XML and HTML parser for text tags, which runs in the worker as in the page; HTML made into text, XML indented.

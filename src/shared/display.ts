@@ -2,7 +2,7 @@
  * What a page looks like with a choice of bands, contrast and colour map:
  * shared by the viewer (its controls and histogram) and the decoder worker.
  */
-import type { ChannelStats, ColorModel, PageInfo, ToneMode } from './protocol';
+import type { ChannelSpec, ChannelStats, ColorModel, PageInfo, ToneMode } from './protocol';
 
 /** How a sample's values convert to what they measure (GDAL's scale and offset), and its unit. */
 export interface Scaling {
@@ -55,6 +55,62 @@ export function validBands(page: PageInfo, bands: readonly unknown[] | undefined
     return [];
   }
   return bands.every((b) => choices.includes(b as number)) ? (bands as number[]).slice() : [];
+}
+
+/** Whether a page can be shown as channels in colours: it has two samples or more besides alpha. */
+export function canShowChannels(page: PageInfo): boolean {
+  return selectableBands(page).length >= 2;
+}
+
+/** The channels of `channels` that the page has; none if it cannot show channels. */
+export function validChannels(page: PageInfo, channels: readonly ChannelSpec[] | undefined): ChannelSpec[] {
+  const choices = selectableBands(page);
+  return Array.isArray(channels) && choices.length >= 2 ? channels.filter((c) => choices.includes(c.sample)) : [];
+}
+
+/** Colours of the first channels, where the file gives none: blue, green, red, magenta, cyan, yellow. */
+const CHANNEL_COLORS: [number, number, number][] = [
+  [0, 0, 255],
+  [0, 255, 0],
+  [255, 0, 0],
+  [255, 0, 255],
+  [0, 255, 255],
+  [255, 255, 0],
+];
+
+/**
+ * The colour of the `index`th channel by default: those above, then hues a
+ * golden angle apart; for the first three of an RGB image, red, green and blue.
+ */
+export function defaultChannelColor(index: number, page?: PageInfo): [number, number, number] {
+  if (page?.colorModel === 'rgb' && index < 3) return [index === 0 ? 255 : 0, index === 1 ? 255 : 0, index === 2 ? 255 : 0];
+  if (index < CHANNEL_COLORS.length) return [...CHANNEL_COLORS[index]];
+  const hue = (30 + (index - CHANNEL_COLORS.length) * 137.508) % 360;
+  // Full saturation and value: each component rises, holds and falls around the wheel.
+  const component = (n: number) => {
+    const k = (n + hue / 60) % 6;
+    return Math.round(255 * (1 - Math.max(0, Math.min(k, 4 - k, 1))));
+  };
+  return [component(5), component(3), component(1)];
+}
+
+/**
+ * The values shown from black to full colour, per channel: its own range, or
+ * one from the contrast mode and its statistics (`stats`, by channel, where
+ * known), as it would be shown alone.
+ */
+export function channelRanges(
+  page: PageInfo,
+  channels: readonly ChannelSpec[],
+  tone: ToneMode,
+  stats: readonly (ChannelStats | undefined)[],
+): [number, number][] {
+  return channels.map((channel, i) => {
+    const own = channel.range;
+    if (own && own[1] > own[0]) return [own[0], own[1]];
+    const known = stats[i];
+    return viewRanges(page, [channel.sample], tone, null, known ? [known] : [])[0];
+  });
 }
 
 /** How the shown samples make colours: grey for one band, RGB for three. */

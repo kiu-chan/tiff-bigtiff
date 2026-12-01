@@ -6,6 +6,7 @@ import { colorSamples, validBands, viewModel } from '../shared/display';
 import {
   AVERAGE_LIMIT,
   type ByteRange,
+  type ChannelSpec,
   type ChannelStats,
   type ColorModel,
   type FileInfo,
@@ -2519,7 +2520,8 @@ export async function readPixel(page: Page, x: number, y: number): Promise<numbe
 
 /** How a page is shown with a choice of bands and colour map: what to read, and how to colour it. */
 export interface View {
-  model: ColorKind;
+  /** 'channels': each sample in its colour (`channelColors`), added together. */
+  model: ColorKind | 'channels';
   /** The bands asked for, if the page can show them ([] for its own colours). */
   bands: number[];
   /** Samples read from the tiles: the colour samples, then alpha if any. */
@@ -2539,9 +2541,34 @@ export interface View {
   noData: number | null;
   /** The colour samples are stretched together: an RGB picture keeps its colour balance. */
   joint: boolean;
+  /** The colour of each sample, where they are channels. */
+  channelColors?: [number, number, number][];
 }
 
-export function viewOf(page: Page, bands: readonly number[], colormap: ColormapName = 'grey'): View {
+/**
+ * How to show a page: `bands` in its own colours, grey, a colour map or RGB; or,
+ * given `channels` (which the page must have: see validChannels), those, each
+ * in its colour.
+ */
+export function viewOf(page: Page, bands: readonly number[], colormap: ColormapName = 'grey', channels?: readonly ChannelSpec[]): View {
+  if (channels) {
+    const samples = channels.map((c) => c.sample);
+    return {
+      model: 'channels',
+      bands: [],
+      samples,
+      colors: samples.length,
+      whiteIsZero: false,
+      bits: page.info.bitsPerSample[samples[0]] ?? page.bits,
+      format: page.format,
+      alphaScale: 1,
+      alphaAssociated: false,
+      lut: null,
+      noData: page.noDataValue,
+      joint: false,
+      channelColors: channels.map((c) => [c.color[0], c.color[1], c.color[2]]),
+    };
+  }
   const valid = validBands(page.info, bands);
   const model = viewModel(page.info, valid);
   const colours = colorSamples(page.info, valid);
@@ -2657,6 +2684,9 @@ export function toRGBA(
   ranges: readonly [number, number][],
   out = new Uint8ClampedArray(n * 4),
 ): Uint8ClampedArray {
+  if (view.model === 'channels') {
+    return channelsToRGBA(view, data, n, ranges, out);
+  }
   const noData = view.noData;
   const [lo0, k0, m0] = channelScale(ranges[0]);
   const [lo1, k1, m1] = channelScale(ranges[1] ?? ranges[0]);
@@ -2744,6 +2774,49 @@ export function toRGBA(
     out[o + 1] = g;
     out[o + 2] = b;
     out[o + 3] = a;
+  }
+  return out;
+}
+
+/**
+ * Channels added in their colours: each brings its colour in proportion to where
+ * its value is in its range (none below, all above). Values that are NaN (masked,
+ * not read) or NoData bring nothing; a pixel where all are is transparent.
+ */
+function channelsToRGBA(view: View, data: Sample[], n: number, ranges: readonly [number, number][], out: Uint8ClampedArray): Uint8ClampedArray {
+  const count = view.colors;
+  const noData = view.noData;
+  const low = new Float64Array(count);
+  // The part of its range a unit of value is; 0 for a flat range, which shows half the colour.
+  const scale = new Float64Array(count);
+  const colors = new Float64Array(count * 3);
+  for (let c = 0; c < count; c++) {
+    const [lo, hi] = ranges[c] ?? [0, 1];
+    low[c] = lo;
+    scale[c] = hi > lo ? 1 / (hi - lo) : 0;
+    colors.set(view.channelColors![c], c * 3);
+  }
+  for (let i = 0, o = 0; i < n; i++, o += 4) {
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let shown = false;
+    for (let c = 0; c < count; c++) {
+      const v = data[c][i];
+      if (v !== v || v === noData) continue;
+      shown = true;
+      const t = scale[c] === 0 ? 0.5 : (v - low[c]) * scale[c];
+      if (t <= 0) continue;
+      const f = t < 1 ? t : 1;
+      r += f * colors[c * 3];
+      g += f * colors[c * 3 + 1];
+      b += f * colors[c * 3 + 2];
+    }
+    if (!shown) continue;
+    out[o] = r;
+    out[o + 1] = g;
+    out[o + 2] = b;
+    out[o + 3] = 255;
   }
   return out;
 }

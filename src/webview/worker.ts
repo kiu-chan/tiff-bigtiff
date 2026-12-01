@@ -1,4 +1,4 @@
-import { effectiveTone, isAdjustable, viewRanges } from '../shared/display';
+import { channelRanges, effectiveTone, isAdjustable, validChannels, viewRanges } from '../shared/display';
 import { MAX_TEXT_LENGTH, type ByteRange, type DisplaySpec, type MainToWorker, type TileSpec, type ViewStats, type WorkerToMain } from '../shared/protocol';
 import { setJpeg2000Wasm } from './jpeg2000';
 import { setJpegXlWasm } from './jpegxl';
@@ -414,19 +414,25 @@ async function renderTile(job: Job): Promise<void> {
     throw new Error(page.info.unsupported);
   }
   const { display } = job;
-  const view = viewOf(page, display.bands, display.colormap);
+  // Channels each in its colour, or bands (see DisplaySpec).
+  const channels = display.channels && validChannels(page.info, display.channels);
+  const view = viewOf(page, display.bands, display.colormap, channels);
   const colours = view.samples.slice(0, view.colors);
-  const adjustable = isAdjustable(page.info, view.bands);
+  // A channel stretches as it would alone; a range of its own replaces a custom one.
+  const toneBands = channels ? colours.slice(0, 1) : view.bands;
+  const adjustable = isAdjustable(page.info, toneBands);
+  const tone = effectiveTone(page.info, toneBands, display.tone, channels ? null : display.range);
   // Only a stretch from the statistics needs them; the full range and a custom one do not.
-  const tone = effectiveTone(page.info, view.bands, display.tone, display.range);
-  const needsStats = adjustable && (tone === 'minmax' || tone === 'percentile');
+  const needsStats = adjustable && (tone === 'minmax' || tone === 'percentile') && (!channels || channels.some((c) => !c.range));
   const { outWidth, outHeight } = spec;
   const send = (data: RegionResult['data'], rows: number, final: boolean) => {
     if (job.cancelled) {
       throw new CancelledError();
     }
-    // The values shown as black and white, from the statistics once known (if a stretch needs them).
-    const ranges = viewRanges(page.info, view.bands, display.tone, display.range, (needsStats && viewStats(page, view)) || []);
+    // The values shown as black and white (or full colour), from the statistics once known (if a stretch needs them).
+    const ranges = channels
+      ? channelRanges(page.info, channels, tone, needsStats ? colours.map((s) => page.sampleStats.get(s)) : [])
+      : viewRanges(page.info, view.bands, display.tone, display.range, (needsStats && viewStats(page, view)) || []);
     const rgba = toRGBA(view, data, rows * outWidth, ranges, new Uint8ClampedArray(outWidth * outHeight * 4));
     post(
       { type: 'tile', generation, id: spec.id, width: outWidth, height: outHeight, rgba: rgba.buffer as ArrayBuffer, final },
@@ -434,6 +440,11 @@ async function renderTile(job: Job): Promise<void> {
     );
   };
 
+  if (colours.length === 0) {
+    // No channel shown: nothing to read.
+    send([], outHeight, true);
+    return;
+  }
   if (overviewServes(page, spec.window, outWidth) && (await renderFromOverview(tiff, job, view, needsStats, send))) {
     return;
   }

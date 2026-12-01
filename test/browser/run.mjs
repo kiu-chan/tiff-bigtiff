@@ -523,6 +523,101 @@ await test('bands, colour maps and a custom range', async () => {
   assertNoLogs();
 });
 
+await test('channels: each in its colour, shown or hidden, with a range of its own', async () => {
+  await open('multiband_u16.tif');
+  await stable();
+  const [x, y] = position((await readout()).pos);
+  // Where each band's value is in its range (min-max), out of 255.
+  const t = (k) => (bandValue(k, x, y) * 255) / bandMax(k);
+  const rows = () =>
+    browser.evaluate(`Array.from(document.querySelectorAll('#channels .channel'), (row) => [
+      row.querySelector('.channel-name').textContent,
+      row.querySelector('input').checked,
+      row.querySelector('.swatch').dataset.colour,
+      row.classList.contains('selected'),
+    ])`);
+  const row = (i) => `document.querySelectorAll('#channels .channel')[${i}]`;
+  const pickerOpen = () => browser.evaluate(`document.getElementById('colourPicker').matches(':popover-open')`);
+
+  await choose('bands', 'channels');
+  await stable();
+  assert.equal(await isHidden('adjust'), false, 'the panel lists the channels');
+  assert.equal(await text('histToggle'), 'Channels');
+  assert.equal(await isHidden('colormapGroup'), true);
+  assert.equal(await browser.evaluate(`document.querySelector('#tone option[value="custom"]').hidden`), true, 'a custom range is each channel\'s own');
+  assert.deepEqual(await rows(), [
+    ['Channel 1', true, '#0000ff', true],
+    ['Channel 2', true, '#00ff00', false],
+    ['Channel 3', true, '#ff0000', false],
+    ['Channel 4', true, '#ff00ff', false],
+    ['Channel 5', true, '#00ffff', false],
+  ]);
+  // Channels 4 and 5 hidden: bands 1 to 3 in blue, green and red.
+  await browser.evaluate(`${row(3)}.querySelector('input').click()`);
+  await browser.evaluate(`${row(4)}.querySelector('input').click()`);
+  await stable();
+  assertClose((await centre()).slice(0, 3), [t(2), t(1), t(0)], 1, 'channels 1 to 3');
+  // The colour picker of channel 1: its colour marked; Escape closes it, back to the swatch.
+  await browser.evaluate(`${row(0)}.querySelector('.swatch').click()`);
+  assert.equal(await pickerOpen(), true);
+  assert.equal(await browser.evaluate(`document.activeElement.dataset.colour + ' ' + document.activeElement.getAttribute('aria-pressed')`), '#0000ff true');
+  await browser.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+  assert.equal(await pickerOpen(), false);
+  assert.equal(await browser.evaluate(`document.activeElement === ${row(0)}.querySelector('.swatch')`), true);
+  // A colour typed: channel 3 in #f00 (as it was), then channel 1 in white, from the palette: it adds to each component.
+  await browser.evaluate(`${row(2)}.querySelector('.swatch').click()`);
+  await choose('colourHex', 'nonsense');
+  assert.equal(await browser.evaluate(`document.getElementById('colourHex').getAttribute('aria-invalid')`), 'true');
+  await choose('colourHex', '#f00');
+  assert.equal(await pickerOpen(), false);
+  await browser.evaluate(`${row(0)}.querySelector('.swatch').click()`);
+  await browser.evaluate(`document.querySelector('#colourSwatches [data-colour="#ffffff"]').click()`);
+  assert.equal(await pickerOpen(), false);
+  await stable();
+  const white = [t(2) + t(0), t(1) + t(0), t(0)].map((v) => Math.min(255, v));
+  assertClose((await centre()).slice(0, 3), white, 1, 'channel 1 in white');
+
+  // Channel 2's histogram, and a range of its own: above it, its whole colour.
+  await browser.evaluate(`${row(1)}.querySelector('.channel-name').click()`);
+  await browser.waitFor(`document.getElementById('histogramTitle').textContent === 'Histogram: Channel 2' && document.getElementById('statsList').children.length > 0`);
+  assert.equal(await browser.evaluate(`document.getElementById('statsList').rows[0].cells[1].textContent`), 'Channel 2');
+  assert.equal(await browser.evaluate(`document.getElementById('rangeMax').value`), String(bandMax(1)));
+  assert.equal(await browser.evaluate(`document.getElementById('rangeAuto').disabled`), true);
+  await choose('rangeMin', 0);
+  await choose('rangeMax', Math.round(bandValue(1, x, y) / 2));
+  await stable();
+  const custom = [white[0], 255, white[2]];
+  assertClose((await centre()).slice(0, 3), custom, 1, 'channel 2 above its range');
+  assert.equal(await browser.evaluate(`document.getElementById('tone').value`), 'minmax', 'the others keep the contrast mode');
+
+  // Restored with the webview.
+  await new Promise((r) => setTimeout(r, 500)); // the state is saved shortly after a change
+  await open('multiband_u16.tif', '', { keepState: true });
+  await stable();
+  assert.equal(await browser.evaluate(`document.getElementById('bands').value`), 'channels');
+  assert.deepEqual(await rows(), [
+    ['Channel 1', true, '#ffffff', false],
+    ['Channel 2', true, '#00ff00', true],
+    ['Channel 3', true, '#ff0000', false],
+    ['Channel 4', false, '#ff00ff', false],
+    ['Channel 5', false, '#00ffff', false],
+  ]);
+  assert.equal(await browser.evaluate(`document.getElementById('rangeMax').value`), String(Math.round(bandValue(1, x, y) / 2)));
+  assertClose((await centre()).slice(0, 3), custom, 1, 'restored');
+
+  // Auto: back to the contrast mode.
+  await browser.evaluate(`document.getElementById('rangeAuto').click()`);
+  await stable();
+  assertClose((await centre()).slice(0, 3), white, 1, 'channel 2 back to min-max');
+  // One band again: its histogram, no channels.
+  await choose('bands', 'b0');
+  await stable();
+  assert.equal(await text('histToggle'), 'Histogram');
+  assert.equal(await isHidden('channelsSection'), true);
+  assert.equal(await text('histogramTitle'), 'Histogram');
+  assertNoLogs();
+});
+
 await test('the default colour map and contrast come from the settings', async () => {
   const settings = `&settings=${encodeURIComponent(JSON.stringify({ defaultColormap: 'magma', defaultContrast: 'full' }))}`;
   await open('multiband_u16.tif', settings);

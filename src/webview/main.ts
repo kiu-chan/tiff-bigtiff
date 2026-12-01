@@ -1,6 +1,9 @@
 import { COLORMAP_LABELS, COLORMAPS, colormapLut, isColormap, type ColormapName } from '../shared/colormaps';
 import {
+  canShowChannels,
+  channelRanges,
   colorSamples,
+  defaultChannelColor,
   effectiveTone,
   fullRange,
   isAdjustable,
@@ -28,6 +31,7 @@ import {
 } from '../shared/geo';
 import {
   AVERAGE_LIMIT,
+  type ChannelSpec,
   type ChannelStats,
   type DisplaySpec,
   type FileInfo,
@@ -58,10 +62,28 @@ interface SavedState {
   range?: [number, number] | null;
   colormap?: ColormapName;
   bands?: number[];
+  /** Channels shown each in its colour, instead of `bands`. */
+  channelMode?: boolean;
+  /** The choices made for each channel, by sample. */
+  channels?: (ChannelChoice | null)[];
+  /** The channel whose histogram the panel shows. */
+  channel?: number;
   info: boolean;
   histogram?: boolean;
   /** Fitted to the window, or zoomed with the stage centre on image pixel (cx, cy). */
   view: { fit: 'auto' | 'fit' } | { scale: number; cx: number; cy: number };
+}
+
+/** What the user chose for a channel: its colour, whether it is hidden, its own range. */
+interface ChannelChoice {
+  color?: [number, number, number];
+  hidden?: boolean;
+  range?: [number, number] | null;
+}
+
+/** A channel of a page as it is shown. */
+interface Channel extends ChannelSpec {
+  visible: boolean;
 }
 
 declare function acquireVsCodeApi(): {
@@ -126,6 +148,14 @@ const zoomLabel = $<HTMLSpanElement>('zoomLabel');
 const histToggle = $<HTMLButtonElement>('histToggle');
 const infoToggle = $<HTMLButtonElement>('infoToggle');
 const adjustPanel = $<HTMLElement>('adjust');
+const channelsSection = $<HTMLDivElement>('channelsSection');
+const channelList = $<HTMLDivElement>('channels');
+const histogramSection = $<HTMLDivElement>('histogramSection');
+const histogramTitle = $<HTMLHeadingElement>('histogramTitle');
+const histogramNote = $<HTMLParagraphElement>('histogramNote');
+const colourPicker = $<HTMLDivElement>('colourPicker');
+const colourSwatches = $<HTMLDivElement>('colourSwatches');
+const colourHex = $<HTMLInputElement>('colourHex');
 const histCanvas = $<HTMLCanvasElement>('histogram');
 const colorbarCanvas = $<HTMLCanvasElement>('colorbar');
 const rangeMin = $<HTMLInputElement>('rangeMin');
@@ -174,6 +204,14 @@ let panelId = '';
 // The user's choices of display, kept across pages; undefined: the page's default.
 /** [] for the page's own colours, [band], or [red, green, blue]. */
 let bands: number[] = [];
+/** Whether channels are shown, each in its colour and added together (as fluorescence images are), instead of `bands`. */
+let channelMode = false;
+/** The user's choices for each channel, by sample. */
+let channelChoices: (ChannelChoice | undefined)[] = [];
+/** The channel whose histogram and range the panel shows, by sample. */
+let selectedChannel = 0;
+/** The channel whose colour the colour picker chooses, by sample. */
+let pickerChannel: number | undefined;
 let toneChoice: ToneMode | undefined;
 let colormapChoice: ColormapName | undefined;
 let customRange: [number, number] | null = null;
@@ -766,8 +804,54 @@ function whenLoaded(timeout: number): Promise<void> {
 // Display: bands, colour map, contrast
 // ---------------------------------------------------------------------------
 
+/** Whether the page is shown as channels, each in its colour. */
+function showsChannels(page: PageInfo): boolean {
+  return channelMode && canShowChannels(page);
+}
+
+/** Every channel of the page, with the user's choices or the defaults. */
+function pageChannels(page: PageInfo): Channel[] {
+  return selectableBands(page).map((sample, i) => {
+    const choice = channelChoices[sample];
+    return { sample, color: choice?.color ?? defaultChannelColor(i, page), range: choice?.range ?? null, visible: !choice?.hidden };
+  });
+}
+
+/** The channel the panel shows: the one chosen, if the page has it, otherwise the first. */
+function panelChannel(page: PageInfo): Channel {
+  const channels = pageChannels(page);
+  return channels.find((c) => c.sample === selectedChannel) ?? channels[0];
+}
+
+function chooseChannel(sample: number, choice: ChannelChoice): void {
+  channelChoices[sample] = { ...channelChoices[sample], ...choice };
+}
+
+function channelLabel(page: PageInfo, band: number): string {
+  const label = page.sampleLabels[band];
+  return label && label !== `S${band}` && label !== 'Value' ? label : `Channel ${band + 1}`;
+}
+
+/** The bands whose histogram and range the panel shows: those shown, or the channel chosen. */
+function histogramBands(page: PageInfo): number[] {
+  return showsChannels(page) ? [panelChannel(page).sample] : validBands(page, bands);
+}
+
 /** How the page is shown: the user's choices where the page allows them, its defaults otherwise. */
 function displayFor(page: PageInfo): DisplaySpec {
+  if (showsChannels(page)) {
+    // Each channel stretches as it would alone; a custom range is a channel's own.
+    const channels = pageChannels(page);
+    const first = [channels[0].sample];
+    const tone = toneChoice === 'custom' ? undefined : toneChoice;
+    return {
+      bands: [],
+      channels: channels.filter((c) => c.visible).map(({ sample, color, range }) => ({ sample, color, range })),
+      tone: effectiveTone(page, first, tone ?? (isDataView(page, first) ? settings.defaultContrast : 'full'), null),
+      range: null,
+      colormap: 'grey',
+    };
+  }
   const shown = validBands(page, bands);
   const data = isDataView(page, shown);
   return {
@@ -779,7 +863,7 @@ function displayFor(page: PageInfo): DisplaySpec {
 }
 
 function statsKey(page: PageInfo, index = pageIndex): string {
-  return `${index}|${validBands(page, bands).join(',')}`;
+  return `${index}|${histogramBands(page).join(',')}`;
 }
 
 /** Statistics of the current view, as the stretch uses them (pooled for an RGB picture). */
@@ -788,10 +872,17 @@ function shownStats(page: PageInfo): { data: ViewStats; stretch: ChannelStats[] 
   return data ? { data, stretch: data.joint ? [data.joint] : data.channels } : undefined;
 }
 
-/** The values shown as black and white, per colour channel, once known. */
+/** The values shown as black and white, per colour channel (or of the channel the panel shows), once known. */
 function currentRanges(page: PageInfo): [number, number][] | undefined {
   const display = displayFor(page);
   const known = shownStats(page);
+  if (showsChannels(page)) {
+    const channel = panelChannel(page);
+    if (!channel.range && !known && (display.tone === 'minmax' || display.tone === 'percentile')) {
+      return undefined;
+    }
+    return channelRanges(page, [channel], display.tone, [known?.stretch[0]]);
+  }
   if (!known && (display.tone === 'minmax' || display.tone === 'percentile')) {
     return undefined;
   }
@@ -812,12 +903,20 @@ function requestStats(): void {
   if (stats?.key === key) {
     return;
   }
-  const shown = validBands(page, bands);
+  const shown = histogramBands(page);
   if (!isAdjustable(page, shown)) {
     stats = { key, data: null };
     return;
   }
   postToWorker({ type: 'stats', reqId: ++statsRequest, page: pageIndex, bands: shown });
+}
+
+/** What the panel shows changed, not the image. */
+function panelChanged(): void {
+  updateDisplayControls();
+  requestStats();
+  drawHistogram();
+  scheduleSave();
 }
 
 /** The display changed: render again. The tiles on screen stay until replaced. */
@@ -860,6 +959,7 @@ function updateDisplayControls(): void {
   }
   const display = displayFor(page);
   const shown = display.bands;
+  const channels = showsChannels(page);
   const choices = selectableBands(page);
   const natural = page.colorModel !== 'gray' && page.colorModel !== 'palette';
   bandsGroup.hidden = choices.length < 2;
@@ -868,9 +968,17 @@ function updateDisplayControls(): void {
       ...(natural ? [['natural', MODEL_NAMES[page.colorModel]] as [string, string]] : []),
       ...choices.map((b): [string, string] => [`b${b}`, bandLabel(page, b)]),
       ['composite', 'RGB composite'],
+      ['channels', 'Channels'],
     ]);
-    bandsSelect.value =
-      shown.length === 3 ? 'composite' : shown.length === 1 ? `b${shown[0]}` : natural ? 'natural' : `b${choices[0]}`;
+    bandsSelect.value = channels
+      ? 'channels'
+      : shown.length === 3
+        ? 'composite'
+        : shown.length === 1
+          ? `b${shown[0]}`
+          : natural
+            ? 'natural'
+            : `b${choices[0]}`;
     bandSelects.forEach((select, c) => {
       select.hidden = shown.length !== 3;
       if (!select.hidden) {
@@ -879,18 +987,187 @@ function updateDisplayControls(): void {
       }
     });
   }
-  colormapGroup.hidden = viewModel(page, shown) !== 'gray';
+  colormapGroup.hidden = channels || viewModel(page, shown) !== 'gray';
   colormapSelect.value = display.colormap;
 
-  const adjustable = isAdjustable(page, shown);
+  // The contrast of channels: of each as it would be alone, the custom range being each one's own.
+  const histogram = histogramBands(page);
+  const adjustable = isAdjustable(page, histogram);
   toneGroup.hidden = !adjustable;
-  toneSelect.querySelector<HTMLOptionElement>('option[value="full"]')!.hidden = !fullRange(page, shown);
+  toneSelect.querySelector<HTMLOptionElement>('option[value="full"]')!.hidden = !fullRange(page, histogram);
+  toneSelect.querySelector<HTMLOptionElement>('option[value="custom"]')!.hidden = channels;
   toneSelect.value = display.tone;
-  histToggle.hidden = !adjustable;
+  // The panel lists the channels, besides the histogram.
+  histToggle.hidden = !adjustable && !channels;
+  histToggle.textContent = channels ? 'Channels' : 'Histogram';
+  histToggle.title = channels ? 'Channels: which are shown, their colours and contrast (H)' : 'Histogram and contrast range (H)';
   histToggle.setAttribute('aria-pressed', String(histogramOpen));
-  adjustPanel.hidden = !adjustable || !histogramOpen;
+  adjustPanel.hidden = histToggle.hidden || !histogramOpen;
+  channelsSection.hidden = !channels;
+  histogramSection.hidden = !adjustable;
+  histogramTitle.textContent = channels ? `Histogram: ${channelLabel(page, histogram[0])}` : 'Histogram';
+  histogramNote.textContent = channels
+    ? 'Choose a channel to see its histogram. Drag across it, or its edges, to choose the values shown from black to the full colour of the channel. It counts the values of an overview of the page.'
+    : 'Drag across the histogram, or its edges, to choose the values shown from black to white. It counts the values of an overview of the page.';
+  updateChannelList(page);
   updateRangeInputs();
 }
+
+/** Lists the channels; the rows are made again only when the channels change, so that a colour being picked stays open. */
+function updateChannelList(page: PageInfo): void {
+  if (channelsSection.hidden) {
+    return;
+  }
+  const channels = pageChannels(page);
+  const key = JSON.stringify(channels.map((c) => [c.sample, channelLabel(page, c.sample)]));
+  if (channelList.dataset.channels !== key) {
+    channelList.dataset.channels = key;
+    channelList.replaceChildren(...channels.map((c) => channelRow(page, c.sample)));
+  }
+  const chosen = panelChannel(page).sample;
+  channels.forEach((channel, i) => {
+    const row = channelList.children[i] as HTMLElement;
+    const show = row.querySelector('input')!;
+    const [swatch, name] = row.querySelectorAll('button');
+    row.classList.toggle('selected', channel.sample === chosen);
+    name.setAttribute('aria-pressed', String(channel.sample === chosen));
+    show.checked = channel.visible;
+    swatch.dataset.colour = hexColor(channel.color);
+    swatch.style.backgroundColor = swatch.dataset.colour;
+  });
+}
+
+function channelRow(page: PageInfo, sample: number): HTMLElement {
+  const label = channelLabel(page, sample);
+  const row = document.createElement('div');
+  row.className = 'channel';
+  const show = document.createElement('input');
+  show.type = 'checkbox';
+  show.title = `Show ${label}`;
+  show.setAttribute('aria-label', show.title);
+  show.addEventListener('change', () => {
+    chooseChannel(sample, { hidden: !show.checked });
+    displayChanged();
+  });
+  // A colour picker of the page's own: webviews need not have the browser's.
+  const swatch = document.createElement('button');
+  swatch.className = 'swatch';
+  swatch.title = `Colour of ${label}`;
+  swatch.setAttribute('aria-label', swatch.title);
+  swatch.setAttribute('aria-haspopup', 'dialog');
+  swatch.addEventListener('click', () => openColourPicker(sample, swatch));
+  const name = document.createElement('button');
+  name.className = 'channel-name';
+  name.textContent = label;
+  name.title = `The histogram and range of ${label}`;
+  name.addEventListener('click', () => {
+    selectedChannel = sample;
+    panelChanged();
+  });
+  row.append(show, swatch, name);
+  return row;
+}
+
+function hexColor(color: readonly number[]): string {
+  return `#${color.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')}`;
+}
+
+/** A colour written #rrggbb or #rgb (the # may be left out), if it is one. */
+function parseHexColor(text: string): [number, number, number] | undefined {
+  const match = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(text.trim());
+  if (!match) return undefined;
+  const hex = match[1].length === 3 ? [...match[1]].map((c) => c + c).join('') : match[1];
+  const value = Number.parseInt(hex, 16);
+  return [(value >> 16) & 255, (value >> 8) & 255, value & 255];
+}
+
+// ---------------------------------------------------------------------------
+// Colour picker of a channel
+// ---------------------------------------------------------------------------
+
+/** Colours offered for a channel; any other can be typed. */
+const CHANNEL_PALETTE = [
+  '#0000ff',
+  '#00ff00',
+  '#ff0000',
+  '#ff00ff',
+  '#00ffff',
+  '#ffff00',
+  '#ff8000',
+  '#8000ff',
+  '#00ff80',
+  '#ff0080',
+  '#ffffff',
+  '#808080',
+];
+
+colourSwatches.replaceChildren(
+  ...CHANNEL_PALETTE.map((hex) => {
+    const swatch = document.createElement('button');
+    swatch.className = 'swatch';
+    swatch.dataset.colour = hex;
+    swatch.style.backgroundColor = hex;
+    swatch.title = hex;
+    swatch.addEventListener('click', () => pickColour(parseHexColor(hex)!));
+    return swatch;
+  }),
+);
+
+/** Opens the colour picker of a channel under its swatch (or closes it, if it is open for it). */
+function openColourPicker(sample: number, swatch: HTMLElement): void {
+  const page = currentPage();
+  if (!page) return;
+  if (colourPicker.matches(':popover-open')) {
+    colourPicker.hidePopover();
+    if (pickerChannel === sample) return;
+  }
+  pickerChannel = sample;
+  const colour = hexColor(pageChannels(page).find((c) => c.sample === sample)?.color ?? [0, 0, 0]);
+  colourPicker.setAttribute('aria-label', `Colour of ${channelLabel(page, sample)}`);
+  colourHex.value = colour;
+  colourHex.removeAttribute('aria-invalid');
+  for (const option of colourSwatches.querySelectorAll<HTMLElement>('.swatch')) {
+    option.setAttribute('aria-pressed', String(option.dataset.colour === colour));
+  }
+  colourPicker.showPopover();
+  // Below the swatch, or above it if there is no room; within the window.
+  const at = swatch.getBoundingClientRect();
+  const { offsetWidth: width, offsetHeight: height } = colourPicker;
+  colourPicker.style.left = `${Math.max(4, Math.min(innerWidth - width - 4, at.left))}px`;
+  colourPicker.style.top = `${at.bottom + 4 + height <= innerHeight ? at.bottom + 4 : Math.max(4, at.top - 4 - height)}px`;
+  (colourSwatches.querySelector<HTMLElement>('[aria-pressed="true"]') ?? colourHex).focus();
+}
+
+/** Gives the channel of the picker a colour, and closes it. */
+function pickColour(color: [number, number, number]): void {
+  if (pickerChannel === undefined) return;
+  chooseChannel(pickerChannel, { color });
+  closeColourPicker();
+  displayChanged();
+}
+
+/** Closes the colour picker, back to the swatch it was opened from. */
+function closeColourPicker(): void {
+  if (colourPicker.matches(':popover-open')) colourPicker.hidePopover();
+  const index = currentPage() ? pageChannels(currentPage()!).findIndex((c) => c.sample === pickerChannel) : -1;
+  channelList.children[index]?.querySelector<HTMLElement>('.swatch')?.focus();
+}
+
+colourHex.addEventListener('change', () => {
+  const color = parseHexColor(colourHex.value);
+  if (color) {
+    pickColour(color);
+  } else {
+    colourHex.setAttribute('aria-invalid', 'true');
+  }
+});
+
+colourPicker.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    closeColourPicker();
+    event.preventDefault();
+  }
+});
 
 function updateRangeInputs(): void {
   const page = currentPage();
@@ -906,7 +1183,7 @@ function updateRangeInputs(): void {
     }
     input.setAttribute('aria-invalid', String(rangeDraft));
   }
-  rangeAuto.disabled = toneChoice === undefined;
+  rangeAuto.disabled = showsChannels(page) ? !panelChannel(page).range : toneChoice === undefined;
 
   // Statistics of each channel shown: a column per colour, or one for a single band.
   const known = shownStats(page);
@@ -917,7 +1194,7 @@ function updateRangeInputs(): void {
   };
   const rows: HTMLTableRowElement[] = [];
   if (known) {
-    const shown = displayFor(page).bands;
+    const shown = histogramBands(page);
     const { channels } = known.data;
     if (channels.length > 1) {
       const head = document.createElement('tr');
@@ -928,7 +1205,7 @@ function updateRangeInputs(): void {
       rows.push(head);
     } else if (shown.length) {
       const head = document.createElement('tr');
-      head.append(cell('th', ''), cell('th', bandLabel(page, shown[0])));
+      head.append(cell('th', ''), cell('th', showsChannels(page) ? channelLabel(page, shown[0]) : bandLabel(page, shown[0])));
       rows.push(head);
     }
     // In what the values measure: a negative scale turns the minimum into the maximum.
@@ -958,10 +1235,17 @@ function updateRangeInputs(): void {
  * colour samples shown, if they share one (see sharedScaling).
  */
 function rangeScaling(page: PageInfo): Scaling {
-  return sharedScaling(page, colorSamples(page, displayFor(page).bands));
+  return sharedScaling(page, showsChannels(page) ? histogramBands(page) : colorSamples(page, displayFor(page).bands));
 }
 
+/** Sets the range shown from black to white: of the view, or of the channel the panel shows. */
 function setCustomRange(range: [number, number], delay: number): void {
+  const page = currentPage();
+  if (page && showsChannels(page)) {
+    chooseChannel(panelChannel(page).sample, { range });
+    displayChanged(delay);
+    return;
+  }
   customRange = range;
   toneChoice = 'custom';
   displayChanged(delay);
@@ -1028,7 +1312,9 @@ function drawHistogram(): void {
   const foreground = style.getPropertyValue('--vscode-foreground').trim() || '#cccccc';
 
   const display = displayFor(page);
-  const grey = viewModel(page, display.bands) === 'gray';
+  // The histogram of a channel is drawn in its colour, and its colour bar from black.
+  const channel = showsChannels(page) ? panelChannel(page) : undefined;
+  const grey = !channel && viewModel(page, display.bands) === 'gray';
   const lut = grey && display.colormap !== 'grey' ? colormapLut(display.colormap) : null;
   const bins = data.bins[0]?.length ?? 0;
   const step = (data.hi - data.lo) / Math.max(1, bins);
@@ -1041,6 +1327,9 @@ function drawHistogram(): void {
       const h = (Math.sqrt(counts[i]) / peak) * (height - 2);
       if (data.bins.length > 1) {
         g.fillStyle = CHANNEL_COLOURS[c];
+      } else if (channel) {
+        g.fillStyle = `rgb(${channel.color.join(', ')})`;
+        g.globalAlpha = 0.8;
       } else if (lut && ranges) {
         const [r0, r1] = ranges[0];
         const t = r1 > r0 ? (data.lo + (i + 0.5) * step - r0) / (r1 - r0) : 0.5;
@@ -1073,18 +1362,21 @@ function drawHistogram(): void {
       g.stroke();
     }
   });
-  // The colours of a grey view along the axis.
-  if (grey) {
+  // The colours of a grey view, or of a channel, along the axis.
+  if (grey || channel) {
     const [r0, r1] = ranges[0];
     const barWidth = colorbarCanvas.clientWidth;
     const gradient = lut ?? colormapLut('grey');
-    const inverted = page.photometric === 'WhiteIsZero' && display.bands.length === 0;
+    const inverted = !channel && page.photometric === 'WhiteIsZero' && display.bands.length === 0;
     for (let x = 0; x < barWidth; x++) {
       const v = lo + ((x + 0.5) / barWidth) * (hi - lo);
       let t = r1 > r0 ? (v - r0) / (r1 - r0) : 0.5;
       if (inverted) t = 1 - t;
-      const j = Math.max(0, Math.min(255, Math.round(t * 255))) * 3;
-      bar.fillStyle = `rgb(${gradient[j]}, ${gradient[j + 1]}, ${gradient[j + 2]})`;
+      t = Math.max(0, Math.min(1, t));
+      const j = Math.round(t * 255) * 3;
+      bar.fillStyle = channel
+        ? `rgb(${channel.color.map((c) => Math.round(c * t)).join(', ')})`
+        : `rgb(${gradient[j]}, ${gradient[j + 1]}, ${gradient[j + 2]})`;
       bar.fillRect(x, 0, 1, colorbarCanvas.clientHeight);
     }
   }
@@ -1159,7 +1451,12 @@ for (const input of [rangeMin, rangeMax]) {
 }
 
 rangeAuto.addEventListener('click', () => {
-  toneChoice = undefined;
+  const page = currentPage();
+  if (page && showsChannels(page)) {
+    chooseChannel(panelChannel(page).sample, { range: null });
+  } else {
+    toneChoice = undefined;
+  }
   displayChanged();
 });
 
@@ -1183,6 +1480,9 @@ function saveState(): void {
     range: customRange,
     colormap: colormapChoice,
     bands,
+    channelMode,
+    channels: Array.from(channelChoices, (choice) => choice ?? null),
+    channel: selectedChannel,
     info: !infoPanel.hidden,
     histogram: histogramOpen,
     view: fitMode
@@ -1202,8 +1502,24 @@ function applySavedDisplay(saved: SavedState): void {
   customRange = Array.isArray(range) && range.length === 2 && range.every(Number.isFinite) && range[1] > range[0] ? [range[0], range[1]] : null;
   colormapChoice = isColormap(saved.colormap) ? saved.colormap : undefined;
   bands = Array.isArray(saved.bands) && saved.bands.every(Number.isInteger) ? saved.bands.slice(0, 3) : [];
+  channelMode = saved.channelMode === true;
+  channelChoices = Array.isArray(saved.channels) ? saved.channels.map(savedChannel) : [];
+  selectedChannel = Number.isInteger(saved.channel) ? saved.channel! : 0;
   histogramOpen = saved.histogram === true;
   setInfoVisible(saved.info === true);
+}
+
+/** A channel's choices as saved, if they are valid. */
+function savedChannel(saved: unknown): ChannelChoice | undefined {
+  if (!saved || typeof saved !== 'object') return undefined;
+  const { color, hidden, range } = saved as ChannelChoice;
+  const isRgb = Array.isArray(color) && color.length === 3 && color.every((v) => Number.isInteger(v) && v >= 0 && v <= 255);
+  const isRange = Array.isArray(range) && range.length === 2 && range.every(Number.isFinite) && range[1] > range[0];
+  return {
+    ...(isRgb && { color: [color[0], color[1], color[2]] }),
+    ...(hidden === true && { hidden }),
+    ...(isRange && { range: [range[0], range[1]] }),
+  };
 }
 
 function applySavedView(saved: SavedState['view'] | undefined): void {
@@ -1960,7 +2276,12 @@ document.addEventListener('keydown', (event) => {
     }
     return;
   }
-  if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement || event.altKey) {
+  if (
+    event.target instanceof HTMLSelectElement ||
+    event.target instanceof HTMLInputElement ||
+    colourPicker.contains(event.target as Node) ||
+    event.altKey
+  ) {
     return;
   }
   const mod = event.ctrlKey || event.metaKey;
@@ -2058,7 +2379,11 @@ bandsSelect.addEventListener('change', () => {
   const page = currentPage();
   if (!page) return;
   const value = bandsSelect.value;
-  if (value === 'natural') {
+  channelMode = value === 'channels';
+  if (channelMode) {
+    // Which channels are shown, and their colours, are chosen in the panel.
+    histogramOpen = true;
+  } else if (value === 'natural') {
     bands = [];
   } else if (value === 'composite') {
     const choices = selectableBands(page);

@@ -87,11 +87,22 @@ async function openFixture(name) {
 }
 
 /**
- * Renders `window` of a page as the viewer does: `display` chooses bands,
- * colour map, contrast and range, with the viewer's defaults. Statistics come
- * from the rendered region itself.
+ * Renders `window` of a page as the viewer does: `display` chooses bands (or
+ * channels), colour map, contrast and range, with the viewer's defaults.
+ * Statistics come from the rendered region itself.
  */
 async function render(page, window, outWidth, outHeight, tone, display = {}) {
+  if (display.channels) {
+    const channels = lib.validChannels(page.info, display.channels);
+    const view = lib.viewOf(page, [], 'grey', channels);
+    const { image, window: levelWindow } = lib.chooseLevel(page, window, outWidth);
+    const region = await lib.readRegion(page, image, levelWindow, outWidth, outHeight, {}, view.samples);
+    lib.addStats(page, view.samples, region.data);
+    const first = view.samples.slice(0, 1);
+    const mode = tone ?? (lib.isDataView(page.info, first) ? 'minmax' : 'full');
+    const ranges = lib.channelRanges(page.info, channels, mode, view.samples.map((s) => page.sampleStats.get(s)));
+    return { rgba: lib.toRGBA(view, region.data, outWidth * outHeight, ranges), image, width: outWidth, height: outHeight, ranges };
+  }
   const bands = lib.validBands(page.info, display.bands ?? []);
   const view = lib.viewOf(page, bands, display.colormap ?? 'grey');
   const { image, window: levelWindow } = lib.chooseLevel(page, window, outWidth);
@@ -989,6 +1000,76 @@ await test('multiband_u16.tif: a composite stretches each band', () =>
     assert.deepEqual(lib.validBands(page.info, [7]), []);
     assert.deepEqual(lib.validBands(page.info, [0, 1]), []);
     return composite;
+  }),
+);
+
+await test('channels: the default colours, those a page has, and their ranges', () =>
+  withFixture('multiband_u16.tif', async (tiff) => {
+    const info = tiff.pages[0].info;
+    assert.deepEqual([0, 1, 2, 3, 4, 5].map(lib.defaultChannelColor), [[0, 0, 255], [0, 255, 0], [255, 0, 0], [255, 0, 255], [0, 255, 255], [255, 255, 0]]);
+    // Further channels: saturated colours, each different.
+    const more = Array.from({ length: 10 }, (_, i) => lib.defaultChannelColor(6 + i));
+    assert.ok(more.every((c) => Math.max(...c) === 255 && Math.min(...c) === 0), JSON.stringify(more));
+    assert.equal(new Set(more.map(String)).size, 10);
+    // Those of an RGB image: red, green and blue.
+    await withFixture('rgb16_ranges.tif', async (rgb) => {
+      assert.deepEqual([0, 1, 2].map((i) => lib.defaultChannelColor(i, rgb.pages[0].info)), [[255, 0, 0], [0, 255, 0], [0, 0, 255]]);
+    });
+    const channel = (sample, range = null) => ({ sample, color: [255, 255, 255], range });
+    assert.equal(lib.canShowChannels(info), true);
+    assert.deepEqual(lib.validChannels(info, [channel(4), channel(7), channel(1)]).map((c) => c.sample), [4, 1]);
+    // A page of one sample has no channels to show.
+    await withFixture('gray16_deflate.tif', async (grey) => {
+      assert.equal(lib.canShowChannels(grey.pages[0].info), false);
+      assert.deepEqual(lib.validChannels(grey.pages[0].info, [channel(0)]), []);
+    });
+    // A channel's own range, or one from the contrast mode and its statistics.
+    const stats = { min: 10, max: 900, p02: 50, p98: 800 };
+    assert.deepEqual(lib.channelRanges(info, [channel(0, [5, 6]), channel(1)], 'minmax', [undefined, stats]), [[5, 6], [10, 900]]);
+    assert.deepEqual(lib.channelRanges(info, [channel(1)], 'percentile', [stats]), [[50, 800]]);
+    assert.deepEqual(lib.channelRanges(info, [channel(1)], 'full', []), [[0, 65535]]);
+  }),
+);
+
+await test('channels are added in their colours', () =>
+  withFixture('multiband_u16.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    const [x, y] = [10, 60];
+    const t = (k) => bandValue(k, x, y) / bandValue(k, 79, 63);
+    // Bands 1 to 3 in blue, green and red: as the composite of bands 3, 2, 1. Only they are read.
+    const channels = [0, 1, 2].map((sample) => ({ sample, color: lib.defaultChannelColor(sample), range: null }));
+    assert.deepEqual(lib.viewOf(page, [], 'grey', channels).samples, [0, 1, 2]);
+    const three = await renderFull(page, undefined, { channels });
+    assert.deepEqual(pixel(three, x, y), [t(2), t(1), t(0)].map((v) => Math.round(v * 255)).concat(255));
+    assert.deepEqual(pixel(three, x, y).slice(0, 3), pixel(await renderFull(page, undefined, { bands: [2, 1, 0] }), x, y).slice(0, 3));
+    // Band 4 added in orange, with a range of its own: its colour in proportion, the sums clipped.
+    const v = bandValue(3, x, y);
+    const orange = { sample: 3, color: [255, 128, 0], range: [v - 1000, v + 1000] };
+    const four = await renderFull(page, undefined, { channels: [...channels, orange] });
+    assert.deepEqual(pixel(four, x, y), [Math.min(255, t(2) * 255 + 127.5), t(1) * 255 + 64, t(0) * 255].map(Math.round).concat(255));
+    // Below a channel's range it adds nothing; above, its whole colour.
+    const low = await renderFull(page, undefined, { channels: [{ ...orange, range: [v + 1, v + 2] }] });
+    assert.deepEqual(pixel(low, x, y), [0, 0, 0, 255]);
+    const high = await renderFull(page, undefined, { channels: [{ ...orange, range: [0, 1] }] });
+    assert.deepEqual(pixel(high, x, y), [255, 128, 0, 255]);
+    // No channel: nothing shown.
+    const none = await renderFull(page, undefined, { channels: [] });
+    assert.deepEqual(pixel(none, x, y), [0, 0, 0, 0]);
+    return four;
+  }),
+);
+
+await test('channels: NaN and NoData add nothing, and a pixel where all are is transparent', () =>
+  withFixture('multiband_u16.tif', async (tiff) => {
+    const page = tiff.pages[0];
+    const channels = [
+      { sample: 0, color: [255, 0, 0], range: [0, 10] },
+      { sample: 1, color: [0, 0, 255], range: [0, 10] },
+    ];
+    const view = { ...lib.viewOf(page, [], 'grey', channels), noData: 99 };
+    const data = [new Float32Array([NaN, 5, NaN, 99, 10]), new Float32Array([NaN, NaN, 10, 99, 5])];
+    const rgba = lib.toRGBA(view, data, 5, [[0, 10], [0, 10]]);
+    assert.deepEqual(Array.from(rgba), [0, 0, 0, 0, 128, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0, 255, 0, 128, 255]);
   }),
 );
 

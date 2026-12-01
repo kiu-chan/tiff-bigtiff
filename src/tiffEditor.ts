@@ -335,18 +335,28 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
       <div id="message" hidden></div>
     </div>
     <aside id="adjust" class="panel" hidden>
-      <h3>Histogram</h3>
-      <canvas id="histogram" title="Drag to choose the values shown from black to white"></canvas>
-      <canvas id="colorbar"></canvas>
-      <div class="range">
-        <label>Min <input id="rangeMin" type="text" inputmode="decimal" spellcheck="false" autocomplete="off"></label>
-        <label>Max <input id="rangeMax" type="text" inputmode="decimal" spellcheck="false" autocomplete="off"></label>
-        <button id="rangeAuto" title="Back to the automatic contrast">Auto</button>
+      <div id="channelsSection" hidden>
+        <h3>Channels</h3>
+        <div id="channels" role="group" aria-label="Channels"></div>
       </div>
-      <table id="statsList"></table>
-      <p class="note">Drag across the histogram, or its edges, to choose the values shown from black to white. It counts the values of an overview of the page.</p>
+      <div id="histogramSection">
+        <h3 id="histogramTitle">Histogram</h3>
+        <canvas id="histogram" title="Drag to choose the values shown from black to white"></canvas>
+        <canvas id="colorbar"></canvas>
+        <div class="range">
+          <label>Min <input id="rangeMin" type="text" inputmode="decimal" spellcheck="false" autocomplete="off"></label>
+          <label>Max <input id="rangeMax" type="text" inputmode="decimal" spellcheck="false" autocomplete="off"></label>
+          <button id="rangeAuto" title="Back to the automatic contrast">Auto</button>
+        </div>
+        <table id="statsList"></table>
+        <p class="note" id="histogramNote"></p>
+      </div>
     </aside>
     <aside id="info" class="panel" hidden></aside>
+    <div id="colourPicker" popover>
+      <div id="colourSwatches" role="group" aria-label="Colours"></div>
+      <label>Colour <input id="colourHex" type="text" spellcheck="false" autocomplete="off" placeholder="#rrggbb" title="A colour as #rrggbb, or #rgb"></label>
+    </div>
     <section id="metadata" role="dialog" aria-labelledby="metadataTitle" hidden>
       <header>
         <h2 id="metadataTitle"></h2>
