@@ -19,6 +19,8 @@ import {
   type MainToWorker,
   type PageInfo,
   type PixelWindow,
+  type TextTagInfo,
+  type TextToOpen,
   type TileSpec,
   type ToneMode,
   type ViewerCommand,
@@ -27,6 +29,8 @@ import {
   type WebviewToHost,
   type WorkerToMain,
 } from '../shared/protocol';
+import { formatXml, isCompactXml, parseXml } from '../shared/xml';
+import { closeMetadata, describeText, focusMetadataSearch, isMetadataOpen, showMetadata } from './metadata';
 
 /** What is restored when VS Code recreates the webview (e.g. after a restart). */
 interface SavedState {
@@ -183,6 +187,8 @@ let requestCounter = 0;
 let pixelReq = 0;
 /** Pixel readouts awaited by commands, by request id. */
 const pixelWaiters = new Map<number, (values: number[] | null) => void>();
+/** Whole texts of text tags awaited, by request id. */
+const textWaiters = new Map<number, (text: string | null) => void>();
 /** The pixel under the pointer, and its values once read. */
 let pointed: { x: number; y: number; values: number[] | null } | undefined;
 /** The pixel under the pointer when the context menu opened, for its commands. */
@@ -274,6 +280,9 @@ async function start(fileSize: number): Promise<void> {
   contextPixel = undefined;
   for (const resolve of pixelWaiters.values()) resolve(null);
   pixelWaiters.clear();
+  for (const resolve of textWaiters.values()) resolve(null);
+  textWaiters.clear();
+  closeMetadata();
   clearTiles();
   drawHistogram();
   showMessage(undefined);
@@ -402,6 +411,12 @@ async function onWorkerMessage(message: WorkerToMain): Promise<void> {
         }
       }
       break;
+    case 'text': {
+      const waiter = textWaiters.get(message.reqId);
+      textWaiters.delete(message.reqId);
+      waiter?.(message.text);
+      break;
+    }
   }
 }
 
@@ -480,6 +495,7 @@ function selectPage(index: number, keepView = false): void {
     showMessage('This file contains no images.');
     return;
   }
+  closeMetadata();
   const size = `${page.width}x${page.height}`;
   const sameSize = keepView && size === shownSize;
   shownSize = size;
@@ -1372,6 +1388,10 @@ async function runCommand(command: ViewerCommand): Promise<void> {
     await exportView();
     return;
   }
+  if (command === 'openMetadata') {
+    await openTextTags();
+    return;
+  }
   const page = currentPage();
   const target = contextPixel ?? (pointed && { x: pointed.x, y: pointed.y });
   if (!page || !target) {
@@ -1467,7 +1487,7 @@ async function exportView(): Promise<void> {
 
 document.addEventListener('copy', (event) => {
   // Selected text (e.g. in the info panel) is copied as usual; otherwise the values under the pointer.
-  if (window.getSelection()?.toString() || !pointed?.values || !event.clipboardData) {
+  if (isMetadataOpen() || window.getSelection()?.toString() || !pointed?.values || !event.clipboardData) {
     return;
   }
   event.clipboardData.setData('text/plain', pointed.values.map(formatNumber).join(', '));
@@ -1529,7 +1549,7 @@ function renderInfo(): void {
     infoPanel.replaceChildren();
     return;
   }
-  const section = (title: string, rows: [string, string][]) => {
+  const section = (title: string, rows: [string, string | Node[]][]) => {
     const h = document.createElement('h3');
     h.textContent = title;
     const dl = document.createElement('dl');
@@ -1537,7 +1557,8 @@ function renderInfo(): void {
       const dt = document.createElement('dt');
       dt.textContent = key;
       const dd = document.createElement('dd');
-      dd.textContent = value;
+      if (typeof value === 'string') dd.textContent = value;
+      else dd.append(...value);
       dl.append(dt, dd);
     }
     return [h, dl];
@@ -1589,8 +1610,98 @@ function renderInfo(): void {
     ...section('File', fileRows),
     ...section(info.pages.length > 1 ? `Page ${pageIndex + 1}` : 'Image', pageRows),
     ...(geoRows.length ? section('Georeferencing', geoRows) : []),
-    ...(page.tags.length ? section('Tags', page.tags) : []),
+    ...(page.texts.length || page.tags.length ? section('Tags', [...page.texts.map(textRow), ...page.tags]) : []),
   );
+}
+
+/**
+ * A text tag in the info panel: plain text as it is, cut if long; markup as
+ * what it is. Long text and markup can be viewed whole.
+ */
+function textRow(text: TextTagInfo): [string, string | Node[]] {
+  const whole = text.preview.length === text.length;
+  if (text.kind === 'text' && whole) {
+    return [text.label, text.preview];
+  }
+  const shown = document.createElement('span');
+  if (text.kind === 'text') {
+    shown.textContent = text.preview;
+  } else {
+    shown.className = 'text-kind';
+    shown.textContent = describeText(text);
+  }
+  const button = document.createElement('button');
+  button.className = 'text-view';
+  button.textContent = 'View';
+  button.title = `Show the whole ${text.label.toLowerCase()}`;
+  button.addEventListener('click', () => void viewText(text, button));
+  return [text.label, [shown, button]];
+}
+
+/** The whole text of a text tag of the current page, from the worker; null if it could not be read. */
+function fetchText(tag: number): Promise<string | null> {
+  if (!worker) {
+    return Promise.resolve(null);
+  }
+  const reqId = ++requestCounter;
+  return new Promise((resolve) => {
+    textWaiters.set(reqId, resolve);
+    postToWorker({ type: 'text', reqId, page: pageIndex, tag });
+  });
+}
+
+/** Shows the whole text of a text tag of the current page in the metadata viewer. */
+async function viewText(text: TextTagInfo, button: HTMLElement): Promise<void> {
+  const page = pageIndex;
+  const opening = starts;
+  const whole = await fetchText(text.tag);
+  if (opening !== starts || page !== pageIndex || !button.isConnected) {
+    return; // the file was reloaded, or the page changed, meanwhile
+  }
+  if (whole === null) {
+    notify(`The ${text.label.toLowerCase()} could not be read.`);
+    return;
+  }
+  showMetadata(
+    { label: text.label, kind: text.kind, root: text.root, text: whole, length: text.length },
+    {
+      openAsText: () => vscode.postMessage({ type: 'openText', items: [textToOpen(text, whole)] }),
+      copy: () => vscode.postMessage({ type: 'copy', text: whole }),
+      closed: () => (button.isConnected ? button : stage).focus(),
+    },
+  );
+}
+
+/** A text tag to open in an editor: XML written on few lines is indented. */
+function textToOpen(text: TextTagInfo, whole: string): TextToOpen {
+  if (text.kind === 'xml' && isCompactXml(whole)) {
+    const nodes = parseXml(whole);
+    if (nodes) return { label: text.label, text: formatXml(nodes), language: 'xml' };
+  }
+  return { label: text.label, text: whole, language: text.kind === 'text' ? 'plaintext' : text.kind };
+}
+
+/** Opens the text tags of the current page in an editor (the user picks one if there are several). */
+async function openTextTags(): Promise<void> {
+  const page = currentPage();
+  if (!page) {
+    notify('Open a TIFF file in the viewer first.');
+    return;
+  }
+  if (page.texts.length === 0) {
+    notify(info && info.pages.length > 1 ? 'This page has no text tags.' : 'This image has no text tags.');
+    return;
+  }
+  const items: TextToOpen[] = [];
+  for (const text of page.texts) {
+    const whole = await fetchText(text.tag);
+    if (whole !== null) items.push(textToOpen(text, whole));
+  }
+  if (items.length) {
+    vscode.postMessage({ type: 'openText', items });
+  } else {
+    notify('The text tags could not be read.');
+  }
 }
 
 function setInfoVisible(visible: boolean): void {
@@ -1755,6 +1866,17 @@ function updatePointerReadout(event: MouseEvent): void {
 }
 
 document.addEventListener('keydown', (event) => {
+  if (isMetadataOpen()) {
+    // The metadata viewer covers the image: its keys scroll and search it.
+    if (event.key === 'Escape') {
+      closeMetadata();
+      event.preventDefault();
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+      focusMetadataSearch();
+      event.preventDefault();
+    }
+    return;
+  }
   if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement || event.altKey) {
     return;
   }

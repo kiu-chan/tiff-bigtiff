@@ -24,7 +24,8 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 - **Pixel readout**: the status bar shows the coordinates and the raw sample values under the cursor. Right-click to copy the value or the coordinates; <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>C</kbd> copies the values.
 - **GeoTIFF**: the map coordinates under the cursor, with latitude and longitude for geographic, UTM and Web Mercator coordinate systems; the coordinate system, pixel size and corner in the info panel.
 - **Export View as PNG**: the area in view, at the detail shown, with transparency, and a world file (`.pgw`) when the image is georeferenced.
-- **Info panel**: format, byte order, dimensions, bit depth, compression, tiling, pyramid levels, georeferencing, and common tags (description, software, date, resolution, …).
+- **Info panel**: format, byte order, dimensions, bit depth, compression, tiling, pyramid levels, georeferencing, and tags (description, software, date, XMP, GDAL metadata, resolution, …).
+- **Metadata viewer**: descriptions and other text tags written in XML or HTML (OME-XML, XMP, GDAL metadata, the reports of slide scanners and microscopes) are shown whole and readable: XML as a tree whose elements fold, HTML as its text (headings, paragraphs, lists, tables), with search. **View** in the info panel opens it; **TIFF: Open Metadata as Text** opens a text tag in an editor, XML written on one line indented. The text is read by the extension, never as markup by the browser: nothing in it is run or loaded.
 - Reloads automatically when the file changes on disk, and restores the page, display and view when VS Code reopens the editor.
 - Works in VS Code for the Web (vscode.dev, github.dev), where files are read whole.
 
@@ -42,6 +43,8 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 | Bands, colour map, contrast | **Bands**, **Colours**, **Contrast** | |
 | Histogram and contrast range | **Histogram**, drag across the histogram | <kbd>H</kbd> |
 | Info panel | **Info** | <kbd>I</kbd> |
+| A text tag whole (XML, HTML, long text), and searching it | **View** in the info panel | <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd> (search), <kbd>Enter</kbd> (next match), <kbd>Esc</kbd> (close) |
+| Open the text tags in an editor | **Open as Text** in the metadata viewer, or **TIFF: Open Metadata as Text** in the command palette | |
 | Copy the pixel value, coordinates, map coordinates, latitude and longitude | Right-click | <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>C</kbd> (values) |
 | Export the view as PNG | Right-click, or **TIFF: Export View as PNG…** in the command palette | |
 
@@ -95,6 +98,8 @@ Set the version in `package.json` and write its section in `CHANGELOG.md`, then 
 - `src/webview/tiff.ts`: page/pyramid discovery, chunked region reading with box-filter or nearest-neighbour downsampling, statistics, colour conversion, and georeferencing.
 - `src/webview/pool.ts`: decoder threads: workers that the worker starts from its own script, which decode compressed tiles on other cores (the bands of a tile together, where bands are stored in separate planes), and sum them for the region being read, while it reads the file and adds up the sums.
 - `src/shared/display.ts`, `colormaps.ts`, `geo.ts`: what a page looks like with a choice of bands, contrast and colour map; colour maps; map coordinates.
+- `src/shared/xml.ts`: a lenient XML and HTML parser for text tags, which runs in the worker as in the page; HTML made into text, XML indented.
+- `src/webview/metadata.ts`: the metadata viewer: text tags as a tree that folds (XML) or as text (HTML, plain text), searched.
 - `src/webview/ccitt.ts`: CCITT T.4 / T.6 fax decoder.
 - `src/webview/jpeg.ts`: JPEG tile decoding with the browser's native decoder, optionally at reduced size (geotiff.js' decoder as fallback).
 - `src/webview/jpeg2000.ts`: JPEG 2000 tile decoding with OpenJPEG (WebAssembly, `dist/webview/openjpeg.wasm`), optionally at reduced size.

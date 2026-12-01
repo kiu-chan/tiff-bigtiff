@@ -411,4 +411,51 @@ tifffile.imwrite(path('ycbcr_jpeg_tiled.tif'), np.clip(np.round(ycc), 0, 255).as
                  photometric='ycbcr', compression='jpeg', tile=(256, 256))
 del gy, gx, r, g, b, ycc
 
+# ---------------------------------------------------------------------------
+# Text tags: XML, HTML and long text, as the metadata viewer shows them.
+
+def text_tag(code, text):
+    """An ASCII tag holding UTF-8 text, as writers of non-ASCII metadata store it (tifffile wants 7-bit ASCII)."""
+    return (code, 's', 0, text.encode('utf-8'), True)
+
+
+# OME-XML on one line, on the first of three channel pages; an annotation with
+# many elements tests that matches past the first thousand are shown.
+channels = [('DAPI', -16776961), ('GFP', 16711935), ('mCherry', -65281)]
+ome = ('<?xml version="1.0" encoding="UTF-8"?>'
+       '<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06" Creator="test &amp; fixtures">'
+       '<Image ID="Image:0" Name="cells"><Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" '
+       'SizeX="64" SizeY="48" SizeC="3" SizeZ="1" SizeT="1" PhysicalSizeX="0.325" PhysicalSizeXUnit="µm">'
+       + ''.join(f'<Channel ID="Channel:0:{c}" Name="{name}" Color="{color}"/>' for c, (name, color) in enumerate(channels))
+       + '<TiffData IFD="0" PlaneCount="3"/></Pixels></Image>'
+       '<StructuredAnnotations><MapAnnotation ID="Annotation:0"><Value>'
+       + ''.join(f'<M K="key{i}">value{i}</M>' for i in range(1500))
+       + '</Value></MapAnnotation><CommentAnnotation ID="Annotation:1"><Value>Imaged at 37 °C</Value>'
+       '</CommentAnnotation></StructuredAnnotations></OME>')
+with tifffile.TiffWriter(path('meta_ome.tif')) as tw:
+    for c in range(3):
+        tw.write(np.full((48, 64), 60 * c, np.uint8), metadata=None, extratags=[text_tag(270, ome)] if c == 0 else [])
+
+# HTML with a script, an image that runs script if it loads, a table, a list and a link.
+html = ('<html><head><title>Scan report</title><script>window.__pwned = "script"</script>'
+        '<style>body { color: red }</style></head><body><h1>Acquisition</h1>'
+        '<p>Objective <b>40x</b>, scanned on 2026-11-30.</p><img src="x" onerror="window.__pwned = \'img\'">'
+        '<table><tr><th>Exposure</th><td>12 ms</td></tr><tr><th>Gain</th><td>2.5</td></tr></table>'
+        '<ul><li>First note</li><li>Second <a href="https://example.com/report">report</a></li></ul></body></html>')
+tifffile.imwrite(path('meta_html.tif'), gray8, metadata=None, extratags=[text_tag(270, html)])
+
+# XMP (UTF-8 bytes) and GDAL metadata besides a short plain description.
+xmp = ('<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/">'
+       '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" '
+       'xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Größe</dc:title></rdf:Description></rdf:RDF>'
+       '</x:xmpmeta>' + ' ' * 200 + '<?xpacket end="w"?>').encode('utf-8')
+gdal_metadata = ('<GDALMetadata>\n  <Item name="DESCRIPTION" sample="0" role="description">Height</Item>\n'
+                 '  <Item name="SCALE" sample="0" role="scale">0.01</Item>\n</GDALMetadata>')
+tifffile.imwrite(path('meta_xmp_gdal.tif'), gray8, metadata=None,
+                 extratags=[text_tag(270, 'A DEM'), (700, 'B', len(xmp), xmp, True), text_tag(42112, gdal_metadata)])
+
+# A long plain description, cut in the info panel.
+long_text = '\n'.join(f'line {i}: setting {i * 7} applied' for i in range(200))
+tifffile.imwrite(path('meta_long_text.tif'), gray8, metadata=None, extratags=[text_tag(270, long_text)])
+
 print('fixtures written to', OUT)

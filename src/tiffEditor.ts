@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { isColormap } from './shared/colormaps';
-import type { ByteRange, HostToWebview, ViewerCommand, ViewerSettings, WebviewToHost } from './shared/protocol';
+import type { ByteRange, HostToWebview, TextToOpen, ViewerCommand, ViewerSettings, WebviewToHost } from './shared/protocol';
 
 /** Largest single read served to the webview (protects against corrupt byte counts). */
 const MAX_READ_BYTES = 512 * 1024 * 1024;
@@ -124,6 +124,7 @@ const COMMANDS: Record<string, ViewerCommand> = {
   'tiffBigtiff.copyMapCoordinates': 'copyMapCoordinates',
   'tiffBigtiff.copyLatLon': 'copyLatLon',
   'tiffBigtiff.exportView': 'exportView',
+  'tiffBigtiff.openMetadata': 'openMetadata',
 };
 
 function readSettings(): ViewerSettings {
@@ -251,6 +252,9 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
           case 'notice':
             void vscode.window.showInformationMessage(message.message);
             break;
+          case 'openText':
+            await openText(message.items);
+            break;
         }
       }),
       document.onDidChange(() => void post({ type: 'reload', fileSize: document.size })),
@@ -343,6 +347,19 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
       <p class="note">Drag across the histogram, or its edges, to choose the values shown from black to white. It counts the values of an overview of the page.</p>
     </aside>
     <aside id="info" class="panel" hidden></aside>
+    <section id="metadata" role="dialog" aria-labelledby="metadataTitle" hidden>
+      <header>
+        <h2 id="metadataTitle"></h2>
+        <span id="metadataKind"></span>
+        <span class="spacer"></span>
+        <input id="metadataSearch" type="search" placeholder="Find" aria-label="Find in the text" spellcheck="false" autocomplete="off">
+        <span id="metadataMatches" aria-live="polite"></span>
+        <button id="metadataOpen" title="Open the whole text in an editor">Open as Text</button>
+        <button id="metadataCopy" title="Copy the whole text">Copy</button>
+        <button id="metadataClose" title="Close (Escape)" aria-label="Close">&times;</button>
+      </header>
+      <div id="metadataBody" tabindex="0"></div>
+    </section>
   </div>
   <div id="status">
     <span id="statusSize"></span>
@@ -359,6 +376,23 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
   <script nonce="${nonce}" src="${asset('dist', 'webview', 'main.js')}"></script>
 </body>
 </html>`;
+  }
+}
+
+/** Opens a text of the file in a new editor: the only one, or the one the user picks. */
+async function openText(items: TextToOpen[]): Promise<void> {
+  let item: TextToOpen | undefined = items[0];
+  if (items.length > 1) {
+    const languages = { xml: 'XML', html: 'HTML', plaintext: 'Text' };
+    const picked = await vscode.window.showQuickPick(
+      items.map((it, index) => ({ label: it.label, description: languages[it.language], index })),
+      { placeHolder: 'Text to open' },
+    );
+    item = picked && items[picked.index];
+  }
+  if (item) {
+    const document = await vscode.workspace.openTextDocument({ content: item.text, language: item.language });
+    await vscode.window.showTextDocument(document, { preview: false });
   }
 }
 

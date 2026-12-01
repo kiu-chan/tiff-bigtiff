@@ -4,6 +4,8 @@
 
 - GeoTIFFs with internal transparency masks, as GDAL writes them in Cloud Optimized GeoTIFFs: zoomed out, a single-band image showed the mask of a pyramid level instead of the image, and in other images the masks of pyramid levels showed as extra pages. Masks are now kept apart from the images and their levels.
 - A reduced-resolution image of another bit depth or sample format than the image before it is shown as a page of its own, not used as a pyramid level, where its values were shown on the wrong scale.
+- A metadata viewer shows the description and the other text tags of a page whole. XML (OME-XML, XMP, GDAL metadata, the descriptions of slide scanners) is shown as a tree whose elements fold, HTML as its text (headings, paragraphs, lists, tables), other text line by line; all of it can be searched (<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd>). **View** in the info panel opens it. **Open as Text** there, or **TIFF: Open Metadata as Text** in the command palette, opens a text tag in an editor, with XML written on one line indented. The text is read by the extension itself, never as markup by the browser: nothing in it is run or loaded.
+- The info panel lists XMP (tag 700) and GDAL metadata (tag 42112), and shows XML and HTML as what they are (e.g. "XML, &lt;OME&gt;, 40,523 characters"). Long text there is cut as before, and **View** shows the rest.
 
 ## 0.2.0
 

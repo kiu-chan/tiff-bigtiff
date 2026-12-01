@@ -1,5 +1,5 @@
 import { effectiveTone, isAdjustable, viewRanges } from '../shared/display';
-import type { ByteRange, DisplaySpec, MainToWorker, TileSpec, ViewStats, WorkerToMain } from '../shared/protocol';
+import { MAX_TEXT_LENGTH, type ByteRange, type DisplaySpec, type MainToWorker, type TileSpec, type ViewStats, type WorkerToMain } from '../shared/protocol';
 import { setJpeg2000Wasm } from './jpeg2000';
 import { MessageSource } from './messageSource';
 import { DecodePool, isDecoderThread, serveDecoding } from './pool';
@@ -17,6 +17,7 @@ import {
   readOverview,
   readPixel,
   readRegion,
+  readTextTag,
   setDecodeThreads,
   toRGBA,
   viewOf,
@@ -567,6 +568,22 @@ async function handleStats(message: Extract<MainToWorker, { type: 'stats' }>): P
 }
 
 // ---------------------------------------------------------------------------
+// Whole texts of text tags
+// ---------------------------------------------------------------------------
+
+async function handleText(message: Extract<MainToWorker, { type: 'text' }>): Promise<void> {
+  let text: string | null = null;
+  try {
+    const tiff = await opened!;
+    const page = tiff.pages[message.page];
+    text = (page && (await readTextTag(page.images[0], message.tag))?.slice(0, MAX_TEXT_LENGTH)) ?? null;
+  } catch {
+    // Null: the viewer says the text could not be read.
+  }
+  post({ type: 'text', reqId: message.reqId, text });
+}
+
+// ---------------------------------------------------------------------------
 
 function onMessage(message: MainToWorker): void {
   switch (message.type) {
@@ -607,6 +624,9 @@ function onMessage(message: MainToWorker): void {
       break;
     case 'stats':
       void handleStats(message);
+      break;
+    case 'text':
+      void handleText(message);
       break;
     case 'threads':
       setThreads(message.count);

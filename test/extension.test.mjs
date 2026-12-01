@@ -57,7 +57,18 @@ class EventEmitter {
 
 /** A stand-in for the `vscode` module that records what the extension does. */
 function fakeVscode({ files, settings = {} }) {
-  const log = { providers: [], commands: new Map(), clipboard: [], saved: [], statusMessages: [], infoMessages: [], configListeners: [] };
+  const log = {
+    providers: [],
+    commands: new Map(),
+    clipboard: [],
+    saved: [],
+    statusMessages: [],
+    infoMessages: [],
+    configListeners: [],
+    opened: [],
+    shown: [],
+    picks: [],
+  };
   const vscode = {
     Uri,
     EventEmitter,
@@ -77,10 +88,20 @@ function fakeVscode({ files, settings = {} }) {
         return Uri.joinPath(options.defaultUri, '..', 'chosen.png');
       },
       setStatusBarMessage: (text) => log.statusMessages.push(text),
+      // Picks the last item.
+      showQuickPick: async (items, options) => {
+        log.picks.push({ items, options });
+        return items[items.length - 1];
+      },
+      showTextDocument: async (document, options) => log.shown.push({ document, options }),
       showInformationMessage: async (text) => log.infoMessages.push(text),
       showErrorMessage: async (text) => log.infoMessages.push(`error: ${text}`),
     },
     workspace: {
+      openTextDocument: async (options) => {
+        log.opened.push(options);
+        return { options };
+      },
       createFileSystemWatcher: () => ({ onDidChange() {}, onDidCreate() {}, dispose() {} }),
       fs: {
         readFile: async (uri) => {
@@ -245,10 +266,32 @@ for (const [bundle, node] of [
     panel.posted.length = 0;
     log.commands.get('tiffBigtiff.copyPixelValue')({ webview: 'tiffBigtiff.viewer', tiffPanel: '1' });
     log.commands.get('tiffBigtiff.exportView')(); // from the command palette: the active viewer
+    log.commands.get('tiffBigtiff.openMetadata')();
     assert.deepEqual(plain(panel.posted), [
       { type: 'command', command: 'copyValue' },
       { type: 'command', command: 'exportView' },
+      { type: 'command', command: 'openMetadata' },
     ]);
+  });
+
+  await test('opens a text of the file in an editor, or the one picked of several', async () => {
+    await panel.send({ type: 'openText', items: [{ label: 'Description', text: '<a/>', language: 'xml' }] });
+    assert.deepEqual(plain(log.opened), [{ content: '<a/>', language: 'xml' }]);
+    assert.equal(log.picks.length, 0);
+    assert.equal(log.shown[0].options.preview, false);
+    log.opened.length = 0;
+    await panel.send({
+      type: 'openText',
+      items: [
+        { label: 'Description', text: 'A DEM', language: 'plaintext' },
+        { label: 'GDAL metadata', text: '<GDALMetadata/>', language: 'xml' },
+      ],
+    });
+    assert.deepEqual(
+      log.picks[0].items.map((item) => [item.label, item.description]),
+      [['Description', 'Text'], ['GDAL metadata', 'XML']],
+    );
+    assert.deepEqual(plain(log.opened), [{ content: '<GDALMetadata/>', language: 'xml' }]);
   });
 
   await test('sends changed settings', async () => {

@@ -8,6 +8,7 @@
  * webview relays the request to the extension host, which reads the file.
  */
 import type { ColormapName } from './colormaps';
+import type { TextKind } from './xml';
 
 export interface ByteRange {
   offset: number;
@@ -45,7 +46,14 @@ export interface ViewerSettings {
 }
 
 /** Commands of the editor's context menu and command palette, run by the webview. */
-export type ViewerCommand = 'copyValue' | 'copyPosition' | 'copyMapCoordinates' | 'copyLatLon' | 'exportView';
+export type ViewerCommand = 'copyValue' | 'copyPosition' | 'copyMapCoordinates' | 'copyLatLon' | 'exportView' | 'openMetadata';
+
+/** A text for the extension host to open in an editor, in the language of that id. */
+export interface TextToOpen {
+  label: string;
+  text: string;
+  language: 'xml' | 'html' | 'plaintext';
+}
 
 /**
  * Downsampled regions of up to this many source pixels are averaged (box
@@ -76,7 +84,9 @@ export type WebviewToHost =
   /** A PNG image of the view, to save; `worldFile` georeferences it (an ESRI world file). */
   | { type: 'export'; data: Uint8Array; name: string; worldFile?: string }
   /** A message for the user (e.g. why a command did nothing). */
-  | { type: 'notice'; message: string };
+  | { type: 'notice'; message: string }
+  /** Texts of the file to open in an editor: one at once, or one the user picks. */
+  | { type: 'openText'; items: TextToOpen[] };
 
 // ---------------------------------------------------------------------------
 // Webview <-> worker
@@ -145,10 +155,25 @@ export interface PageInfo {
   /** Label of each sample, e.g. R, G, B, A. */
   sampleLabels: string[];
   geo: GeoInfo | null;
-  /** Human readable tag list for the info panel. */
+  /** Text tags (description, XMP, GDAL metadata, …), in the order the info panel shows them. */
+  texts: TextTagInfo[];
+  /** Human readable list of other tags for the info panel. */
   tags: [string, string][];
   /** Decoding problem detected up front (e.g. unsupported compression). */
   unsupported?: string;
+}
+
+/** A text tag of a page; its whole text is asked of the worker when needed (MainToWorker 'text'). */
+export interface TextTagInfo {
+  tag: number;
+  label: string;
+  kind: TextKind;
+  /** The name of its root element, if it is markup. */
+  root?: string;
+  /** Its length in characters (UTF-16 code units). */
+  length: number;
+  /** Its start: the whole text if it is short. */
+  preview: string;
 }
 
 export interface FileInfo {
@@ -214,6 +239,8 @@ export type MainToWorker =
     }
   | { type: 'pixel'; reqId: number; page: number; x: number; y: number }
   | { type: 'stats'; reqId: number; page: number; bands: number[] }
+  /** The whole text of a text tag of a page (up to MAX_TEXT_LENGTH). */
+  | { type: 'text'; reqId: number; page: number; tag: number }
   /** The viewer is hidden: stop rendering and drop decoded data. */
   | { type: 'trim' };
 
@@ -241,4 +268,9 @@ export type WorkerToMain =
   | { type: 'tileError'; generation: number; id: string; message: string }
   | { type: 'pixel'; reqId: number; x: number; y: number; values: number[] | null }
   /** Null when the view has no contrast to adjust (e.g. a palette image) or cannot be read. */
-  | { type: 'stats'; reqId: number; page: number; bands: number[]; stats: ViewStats | null };
+  | { type: 'stats'; reqId: number; page: number; bands: number[]; stats: ViewStats | null }
+  /** Null if the tag could not be read. */
+  | { type: 'text'; reqId: number; text: string | null };
+
+/** Texts longer than this many characters are cut when the viewer shows or opens them. */
+export const MAX_TEXT_LENGTH = 16 * 1024 * 1024;

@@ -14,7 +14,9 @@ import {
   type LevelInfo,
   type PageInfo,
   type PixelWindow,
+  type TextTagInfo,
 } from '../shared/protocol';
+import { rootElementName, textKind } from '../shared/xml';
 import { decodeCcitt } from './ccitt';
 import { DeflateDecoder } from './deflate';
 import { canDecodeJpegScaled, JpegDecoder, usesNativeJpeg } from './jpeg';
@@ -48,6 +50,7 @@ const enum Tag {
   JPEGTables = 347,
   ResolutionUnit = 296,
   Software = 305,
+  XMP = 700,
   DateTime = 306,
   Artist = 315,
   HostComputer = 316,
@@ -65,6 +68,7 @@ const enum Tag {
   GeoKeyDirectory = 34735,
   GeoDoubleParams = 34736,
   GeoAsciiParams = 34737,
+  GdalMetadata = 42112,
 }
 
 const COMPRESSION_NAMES: Record<number, string> = {
@@ -115,8 +119,24 @@ const SAMPLE_FORMAT_NAMES: Record<number, string> = {
   4: 'Undefined',
 };
 
-/** Longer text tags (e.g. embedded XML metadata) are cut in the info panel. */
+/** Longer text tags are cut in the info panel; the whole text is shown on demand. */
 const MAX_TAG_TEXT = 1500;
+
+/** The text tags shown in the info panel, in order. */
+const TEXT_TAGS: [Tag, string][] = [
+  [Tag.DocumentName, 'Document name'],
+  [Tag.PageName, 'Page name'],
+  [Tag.ImageDescription, 'Description'],
+  [Tag.Make, 'Make'],
+  [Tag.Model, 'Model'],
+  [Tag.Software, 'Software'],
+  [Tag.DateTime, 'Date/time'],
+  [Tag.Artist, 'Artist'],
+  [Tag.HostComputer, 'Host computer'],
+  [Tag.Copyright, 'Copyright'],
+  [Tag.XMP, 'XMP'],
+  [Tag.GdalMetadata, 'GDAL metadata'],
+];
 
 /** Typed arrays use the platform's byte order: little-endian everywhere VS Code runs. */
 const PLATFORM_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
@@ -313,6 +333,24 @@ async function tagValue(image: GeoTIFFImage, id: number): Promise<unknown> {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The text of a text tag, trimmed: ASCII (read as UTF-8, which is what writers
+ * of non-ASCII text use), or UTF-8 bytes, as XMP is stored. Undefined if the
+ * image has no such text.
+ */
+export async function readTextTag(image: GeoTIFFImage, tag: number): Promise<string | undefined> {
+  const value = await tagValue(image, tag);
+  let text: string | undefined;
+  if (typeof value === 'string') {
+    text = value;
+  } else if (value instanceof Uint8Array || (Array.isArray(value) && value.every((v) => typeof v === 'number'))) {
+    text = new TextDecoder().decode(value instanceof Uint8Array ? value : Uint8Array.from(value));
+  }
+  // NULs end ASCII values, and separate the strings of one with several.
+  text = text?.replace(/\0+$/, '').replace(/\0+/g, '\n').trim();
+  return text || undefined;
 }
 
 function toArray(value: unknown): number[] {
@@ -671,24 +709,22 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
 
   const noData = image.getGDALNoData();
 
-  const tags: [string, string][] = [];
-  const addText = async (label: string, id: number) => {
-    const value = await tagValue(image, id);
-    if (typeof value === 'string' && value.trim()) {
-      const text = value.replace(/\0+$/, '').trim();
-      tags.push([label, text.length > MAX_TAG_TEXT ? `${text.slice(0, MAX_TAG_TEXT)}… (${text.length} characters)` : text]);
+  const texts: TextTagInfo[] = [];
+  for (const [tag, label] of TEXT_TAGS) {
+    const text = await readTextTag(image, tag);
+    if (text !== undefined) {
+      const kind = textKind(text);
+      texts.push({
+        tag,
+        label,
+        kind,
+        ...(kind !== 'text' && { root: rootElementName(text) }),
+        length: text.length,
+        preview: text.length > MAX_TAG_TEXT ? `${text.slice(0, MAX_TAG_TEXT)}…` : text,
+      });
     }
-  };
-  await addText('Document name', Tag.DocumentName);
-  await addText('Page name', Tag.PageName);
-  await addText('Description', Tag.ImageDescription);
-  await addText('Make', Tag.Make);
-  await addText('Model', Tag.Model);
-  await addText('Software', Tag.Software);
-  await addText('Date/time', Tag.DateTime);
-  await addText('Artist', Tag.Artist);
-  await addText('Host computer', Tag.HostComputer);
-  await addText('Copyright', Tag.Copyright);
+  }
+  const tags: [string, string][] = [];
   const xRes = await tagValue(image, Tag.XResolution);
   if (xRes !== undefined) {
     const yRes = await tagValue(image, Tag.YResolution);
@@ -726,6 +762,7 @@ async function describePage(image: GeoTIFFImage, ifd: number): Promise<Page> {
     averaged: kind !== 'palette',
     sampleLabels: labels,
     geo,
+    texts,
     tags,
   };
   const unsupportedSamples = describeUnsupportedSamples(format, bitsPerSample);

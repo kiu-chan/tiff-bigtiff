@@ -29,6 +29,7 @@ await esbuild.build({
       `export * from './src/shared/display.ts';`,
       `export * from './src/shared/geo.ts';`,
       `export * from './src/shared/colormaps.ts';`,
+      `export * from './src/shared/xml.ts';`,
       `export { setJpeg2000Wasm, readJpeg2000Header, Jpeg2000Decoder } from './src/webview/jpeg2000.ts';`,
       `export { DecodePool } from './src/webview/pool.ts';`,
     ].join('\n'),
@@ -864,6 +865,160 @@ await test('geo_rotated_mercator.tif: a rotated grid in Web Mercator', () =>
 await test('files without georeferencing have none', () =>
   withFixture('multiband_u16.tif', async (tiff) => {
     assert.equal(tiff.pages[0].info.geo, null);
+  }),
+);
+
+console.log('Text tags');
+
+await test('the kind of a text: XML, HTML or plain', () => {
+  const cases = [
+    ['Aperio Image Library v12.0.15 | 46000x32914', 'text'],
+    ['ImageJ=1.54f\nimages=3\nchannels=3', 'text'],
+    ['<5 µm wide', 'text'],
+    ['  <?xml version="1.0"?>\n<!-- made by hand --><OME xmlns="x"/>', 'xml'],
+    ['\uFEFF<?xpacket begin=""?><x:xmpmeta xmlns:x="adobe:ns:meta/"/>', 'xml'],
+    ['<GDALMetadata><Item name="A">1</Item></GDALMetadata>', 'xml'],
+    ['<!DOCTYPE html><title>Report</title>', 'html'],
+    ['<?xml version="1.0"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "x.dtd"><html/>', 'html'],
+    ['<p>Exposure <b>12 ms</b></p>', 'html'],
+    ['<TABLE><TR><TD>a</TD></TR></TABLE>', 'html'],
+  ];
+  for (const [text, kind] of cases) assert.equal(lib.textKind(text), kind, text);
+  assert.equal(lib.rootElementName('<?xml version="1.0"?><!DOCTYPE a [<!ENTITY b "c>">]><a:b x="1">'), 'a:b');
+});
+
+await test('XML is parsed leniently', () => {
+  const tree = lib.parseXml(
+    '<?xml version="1.0"?><!-- note --><a x="1 &lt; 2" y=\'q"\' z=bare>' +
+      'one &amp; two &#233;&#x4E2D; &nbsp;<b/><![CDATA[<raw> & text]]><c>unclosed<d>deep</c>' +
+      '</nothing>tail < 3</a>',
+  );
+  assert.deepEqual(tree, [
+    { type: 'instruction', text: 'xml version="1.0"' },
+    { type: 'comment', text: ' note ' },
+    {
+      type: 'element',
+      name: 'a',
+      attributes: [['x', '1 < 2'], ['y', 'q"'], ['z', 'bare']],
+      children: [
+        { type: 'text', text: 'one & two é中 &nbsp;' },
+        { type: 'element', name: 'b', attributes: [], children: [] },
+        { type: 'text', text: '<raw> & text' },
+        {
+          type: 'element',
+          name: 'c',
+          attributes: [],
+          children: [
+            { type: 'text', text: 'unclosed' },
+            { type: 'element', name: 'd', attributes: [], children: [{ type: 'text', text: 'deep' }] },
+          ],
+        },
+        { type: 'text', text: 'tail < 3' },
+      ],
+    },
+  ]);
+  assert.equal(lib.parseXml('no markup here'), null);
+  // A tag cut short at the end of the text, and nesting deeper than the limit.
+  assert.equal(lib.parseXml('<a><b x="1')[0].children[0].name, 'b');
+  const deep = lib.parseXml('<e>'.repeat(lib.MAX_XML_DEPTH + 50));
+  let depth = 0;
+  for (let node = deep[0]; node.children.length; node = node.children[node.children.length - 1]) depth++;
+  assert.equal(depth, lib.MAX_XML_DEPTH);
+});
+
+await test('HTML is read as text: headings, paragraphs, list items, table rows', () => {
+  const html =
+    '<!DOCTYPE html><HTML><head><title>Scan &amp; report</title><style>p { color: red }</style>' +
+    '<script>if (a < b && c) document.write("<p>no</p>")</script></head><body>' +
+    '<h2>Settings</h2><p>Objective <b>40x</b> <i>oil</i>, 37&deg;C&nbsp;&plusmn;&#160;1<br>second line' +
+    '<p>Unclosed paragraph<div>Block<img src="x" onerror="alert(1)">after</div>' +
+    '<table><tr><th>Exposure<td>12 ms<tr><td>Gain<td>2.5</table>' +
+    '<ul><li>One<li>Two <a href="https://example.com/a">link</a><ul><li>Nested</ul><li>Three</ul>' +
+    '<pre>\n  x = 1\n  y = 2\n</pre><p>A <a href="https://example.com/b">https://example.com/b</a></p></body></HTML>';
+  assert.deepEqual(lib.htmlRows(html), [
+    { kind: 'heading', text: 'Scan & report' },
+    { kind: 'heading', text: 'Settings' },
+    // (No-break spaces are spaces in text shown.)
+    { kind: 'text', text: 'Objective 40x oil, 37°C ± 1' },
+    { kind: 'text', text: 'second line' },
+    { kind: 'text', text: 'Unclosed paragraph' },
+    { kind: 'text', text: 'Blockafter' },
+    { kind: 'row', cells: ['Exposure', '12 ms'] },
+    { kind: 'row', cells: ['Gain', '2.5'] },
+    { kind: 'item', text: 'One' },
+    { kind: 'item', text: 'Two link (https://example.com/a)' },
+    { kind: 'item', text: 'Nested' },
+    { kind: 'item', text: 'Three' },
+    { kind: 'pre', text: '  x = 1\n  y = 2' },
+    { kind: 'text', text: 'A https://example.com/b' },
+  ]);
+  // In XML, names keep their case and white space between elements is dropped.
+  assert.deepEqual(lib.parseXml('<A> <b>x</b> </A>'), [
+    { type: 'element', name: 'A', attributes: [], children: [{ type: 'element', name: 'b', attributes: [], children: [{ type: 'text', text: 'x' }] }] },
+  ]);
+});
+
+await test('XML written on one line is indented', () => {
+  const text = '<?xml version="1.0"?><r a="&quot;x&quot;"><s>short</s><t><u/>text\n  on lines</t><!--c--></r>';
+  assert.equal(lib.isCompactXml(text), true);
+  assert.equal(
+    lib.formatXml(lib.parseXml(text)),
+    [
+      '<?xml version="1.0"?>',
+      '<r a="&quot;x&quot;">',
+      '  <s>short</s>',
+      '  <t>',
+      '    <u/>',
+      '    text',
+      '    on lines',
+      '  </t>',
+      '  <!--c-->',
+      '</r>',
+    ].join('\n'),
+  );
+  assert.equal(lib.isCompactXml('<r>\n  <s>a</s>\n  <s>b</s>\n</r>'), false);
+});
+
+await test('text tags: their kind, root, length and start, and their whole text', () =>
+  withFixture('meta_ome.tif', async (tiff) => {
+    const [description, software] = tiff.pages[0].info.texts;
+    assert.equal(description.label, 'Description');
+    assert.equal(description.kind, 'xml');
+    assert.equal(description.root, 'OME');
+    assert.ok(description.length > 30000);
+    assert.equal(description.preview.length, 1501);
+    assert.equal(software.label, 'Software');
+    assert.equal(software.preview, 'tifffile.py');
+    assert.deepEqual(tiff.pages[1].info.texts.map((t) => t.label), ['Software']);
+    const whole = await lib.readTextTag(tiff.pages[0].images[0], 270);
+    assert.equal(whole.length, description.length);
+    assert.match(whole, /PhysicalSizeXUnit="µm"/, 'UTF-8 in an ASCII tag');
+    assert.match(whole, /Imaged at 37 °C<\/Value>/);
+  }),
+);
+
+await test('XMP and GDAL metadata are text tags too', () =>
+  withFixture('meta_xmp_gdal.tif', async (tiff) => {
+    const texts = tiff.pages[0].info.texts;
+    assert.deepEqual(
+      texts.map((t) => [t.label, t.kind, t.root ?? '']),
+      [['Description', 'text', ''], ['Software', 'text', ''], ['XMP', 'xml', 'x:xmpmeta'], ['GDAL metadata', 'xml', 'GDALMetadata']],
+    );
+    const xmp = await lib.readTextTag(tiff.pages[0].images[0], 700);
+    assert.match(xmp, /<dc:title>Größe<\/dc:title>/, 'XMP bytes are UTF-8');
+    assert.ok(xmp.endsWith('<?xpacket end="w"?>'));
+    assert.deepEqual(tiff.pages[0].info.tags.map(([label]) => label), ['Resolution']);
+  }),
+);
+
+await test('a long plain description is cut in its start, not in its whole text', () =>
+  withFixture('meta_long_text.tif', async (tiff) => {
+    const [description] = tiff.pages[0].info.texts;
+    assert.equal(description.kind, 'text');
+    assert.ok(description.length > 5000);
+    assert.equal(description.preview, `${description.preview.slice(0, 1500)}…`);
+    const whole = await lib.readTextTag(tiff.pages[0].images[0], 270);
+    assert.ok(whole.endsWith('line 199: setting 1393 applied'));
   }),
 );
 

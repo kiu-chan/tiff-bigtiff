@@ -578,6 +578,138 @@ await test('copy values and coordinates, and export the view', async () => {
   assertNoLogs();
 });
 
+console.log('Metadata');
+
+/** Clicks the View button of a text tag in the info panel, and waits for the metadata viewer. */
+async function viewText(label) {
+  await browser.evaluate(`(() => {
+    if (document.getElementById('info').hidden) document.getElementById('infoToggle').click();
+    const dt = [...document.querySelectorAll('#info dt')].find((e) => e.textContent === ${JSON.stringify(label)});
+    dt.nextElementSibling.querySelector('button').click();
+  })()`);
+  await browser.waitFor(`!document.getElementById('metadata').hidden`);
+}
+
+/** Types a search into the metadata viewer and presses Enter, as the user would. */
+const search = (query) =>
+  browser.evaluate(`(() => {
+    const input = document.getElementById('metadataSearch');
+    input.value = ${JSON.stringify(query)};
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  })()`);
+
+const key = (k) => browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(k)}, bubbles: true }))`);
+const currentMatch = () => browser.evaluate(`document.querySelector('#metadataBody .current')?.textContent ?? null`);
+/** Clicks a button of the metadata viewer; resolves with what the viewer sent the host meanwhile. */
+const click = (id) =>
+  browser.evaluate(`(() => {
+    const count = window.__host.messages.length;
+    document.getElementById(${JSON.stringify(id)}).click();
+    return window.__host.messages.slice(count);
+  })()`);
+
+await test('HTML metadata is shown as text, and nothing in it runs or loads', async () => {
+  await open('meta_html.tif');
+  await stable();
+  await viewText('Description');
+  assert.match(await browser.evaluate(`[...document.querySelectorAll('#info dd')].map((e) => e.textContent).join('|')`), /\|HTML, [\d,]+ charactersView\|/);
+  assert.equal(await text('metadataTitle'), 'Description');
+  assert.deepEqual(await browser.evaluate(`[...document.getElementById('metadataBody').children].map((e) => [e.className, e.textContent])`), [
+    ['md-heading', 'Scan report'],
+    ['md-heading', 'Acquisition'],
+    ['md-text', 'Objective 40x, scanned on 2026-11-30.'],
+    ['md-row md-pair', 'Exposure12 ms'],
+    ['md-row md-pair', 'Gain2.5'],
+    ['md-item', 'First note'],
+    ['md-item', 'Second report (https://example.com/report)'],
+  ]);
+  await new Promise((r) => setTimeout(r, 300)); // time for an image to fail to load, were one made
+  assert.equal(await browser.evaluate(`window.__pwned ?? null`), null);
+  assert.equal(await browser.evaluate(`document.querySelectorAll('#metadata script, #metadata img, #metadata style, #metadata a').length`), 0);
+
+  await search('gain');
+  assert.equal(await text('metadataMatches'), '1 of 1');
+  assert.equal(await currentMatch(), 'Gain2.5');
+  assert.equal(await browser.evaluate(`document.querySelector('#metadataBody .current mark').textContent`), 'Gain');
+  // The viewer's keys are its own: + does not zoom the image behind it; Escape closes it.
+  const zoom = await text('zoomLabel');
+  await key('+');
+  assert.equal(await text('zoomLabel'), zoom);
+  await key('Escape');
+  assert.equal(await isHidden('metadata'), true);
+  assert.equal(await browser.evaluate(`document.activeElement.className`), 'text-view');
+  assertNoLogs();
+});
+
+await test('XML metadata is a tree that folds, searched past its first thousand elements', async () => {
+  await open('meta_ome.tif');
+  await stable();
+  await viewText('Description');
+  assert.match(await text('metadataKind'), /^XML, <OME>, [\d,]+ characters$/);
+  const top = await browser.evaluate(
+    `[...document.getElementById('metadataBody').children].map((e) => e.tagName === 'DETAILS' ? e.querySelector('summary').textContent : e.textContent)`,
+  );
+  assert.deepEqual(top, ['<?xml version="1.0" encoding="UTF-8"?>', '<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06" Creator="test & fixtures">']);
+  // Open down to depth 2: the image, but not its pixels, nor the 1500 entries of the annotation.
+  const folded = (start) =>
+    browser.evaluate(`!(([...document.querySelectorAll('#metadataBody summary')].find((s) => s.textContent.startsWith(${JSON.stringify(start)}))).parentElement.open)`);
+  assert.equal(await folded('<Image'), false);
+  assert.equal(await folded('<Pixels'), true);
+  assert.equal(await browser.evaluate(`document.querySelectorAll('#metadataBody .xml-row').length < 50`), true);
+
+  await search('key1400');
+  assert.equal(await text('metadataMatches'), '1 of 1');
+  assert.equal(await currentMatch(), '<M K="key1400">value1400</M>');
+  assert.equal(await browser.evaluate(`document.querySelector('#metadataBody .metadata-more').textContent`), 'Show 99 more of 99');
+  await search('KEY14');
+  assert.equal(await text('metadataMatches'), '1 of 111');
+  await search('KEY14');
+  assert.equal(await text('metadataMatches'), '2 of 111');
+  assert.equal(await currentMatch(), '<M K="key140">value140</M>');
+  await search('no such thing');
+  assert.equal(await text('metadataMatches'), 'No matches');
+
+  const [opened] = await click('metadataOpen');
+  assert.equal(opened.type, 'openText');
+  assert.deepEqual(opened.items.map((i) => [i.label, i.language]), [['Description', 'xml']]);
+  const { text: formatted } = opened.items[0];
+  assert.ok(formatted.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n<OME xmlns='), formatted.slice(0, 100));
+  assert.ok(formatted.includes('Creator="test &amp; fixtures">\n  <Image ID="Image:0" Name="cells">\n    <Pixels '));
+  assert.ok(formatted.includes('PhysicalSizeXUnit="µm"'));
+  assert.ok(formatted.includes('\n        <M K="key3">value3</M>\n'));
+  const [copied] = await click('metadataCopy');
+  assert.equal(copied.type, 'copy');
+  assert.ok(copied.text.startsWith('<?xml version="1.0" encoding="UTF-8"?><OME xmlns='), 'the text as the file holds it');
+  assertNoLogs();
+});
+
+await test('a long plain text is cut in the info panel and shown whole by line', async () => {
+  await open('meta_long_text.tif');
+  await stable();
+  await viewText('Description');
+  assert.match(await text('metadataKind'), /^Text, [\d,]+ characters$/);
+  assert.equal(await browser.evaluate(`document.querySelectorAll('#metadataBody .md-line').length`), 200);
+  await search('line 199:');
+  assert.equal(await currentMatch(), 'line 199: setting 1393 applied');
+  assertNoLogs();
+});
+
+await test('the command opens the text tags of the page, XML on one line indented', async () => {
+  await open('meta_xmp_gdal.tif');
+  await stable();
+  const message = await browser.evaluate(`window.__host.command('openMetadata')`);
+  assert.deepEqual(
+    message.items.map((i) => [i.label, i.language]),
+    [['Description', 'plaintext'], ['Software', 'plaintext'], ['XMP', 'xml'], ['GDAL metadata', 'xml']],
+  );
+  assert.equal(message.items[0].text, 'A DEM');
+  assert.match(message.items[2].text, /^<\?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"\?>\n<x:xmpmeta xmlns:x="adobe:ns:meta\/">\n  <rdf:RDF /);
+  assert.match(message.items[2].text, /<dc:title>Größe<\/dc:title>/);
+  assert.ok(message.items[3].text.startsWith('<GDALMetadata>\n  <Item name="DESCRIPTION"'), 'written on lines already: as it is');
+  assertNoLogs();
+});
+
 await browser.close();
 server.close();
 console.log(failures ? `\n${failures} test(s) failed` : '\nAll tests passed');

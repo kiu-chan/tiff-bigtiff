@@ -285,6 +285,201 @@ select[hidden] {
   white-space: pre-wrap;
 }
 
+.panel dd .text-kind {
+  color: var(--vscode-descriptionForeground);
+}
+
+.panel dd .text-view {
+  display: block;
+  margin-top: 4px;
+}
+
+/* The metadata viewer, over the image and the panels. */
+
+#metadata {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  background: var(--vscode-editor-background);
+}
+
+#metadata[hidden] {
+  display: none;
+}
+
+#metadata header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--vscode-panel-border, transparent);
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+}
+
+#metadata h2 {
+  margin: 0;
+  font-size: inherit;
+  font-weight: 600;
+}
+
+#metadataKind,
+#metadataMatches {
+  color: var(--vscode-descriptionForeground);
+  font-variant-numeric: tabular-nums;
+}
+
+#metadata .spacer {
+  flex: 1;
+}
+
+#metadataSearch {
+  width: 14em;
+  height: 24px;
+  padding: 0 4px;
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 2px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+  user-select: text;
+}
+
+#metadataBody {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 12px 16px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--vscode-editor-font-size, 13px);
+  line-height: 1.45;
+  user-select: text;
+}
+
+#metadataBody:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+#metadataBody .metadata-note {
+  margin: 0 0 8px;
+  font-family: var(--vscode-font-family);
+  color: var(--vscode-descriptionForeground);
+}
+
+#metadataBody .metadata-more {
+  margin: 4px 0;
+}
+
+#metadataBody mark {
+  border-radius: 2px;
+  background: var(--vscode-editor-findMatchHighlightBackground, rgba(234, 92, 0, 0.33));
+  color: inherit;
+}
+
+#metadataBody .current {
+  outline: 1px solid var(--vscode-editor-findMatchBorder, var(--vscode-focusBorder));
+}
+
+#metadataBody .current mark {
+  background: var(--vscode-editor-findMatchBackground, rgba(81, 92, 106, 0.8));
+}
+
+.xml-row {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Rows line up with the start tags of folding elements, which follow their marker. */
+#metadataBody > .xml-row,
+.xml-children > .xml-row,
+details > div.xml-row {
+  padding-left: 1.1em;
+}
+
+#metadataBody summary.xml-row {
+  cursor: pointer;
+}
+
+details:not([open]) > summary.xml-row::after {
+  content: '…' attr(data-close);
+  color: var(--vscode-descriptionForeground);
+}
+
+.xml-children {
+  margin-left: 0.35em;
+  padding-left: 0.75em;
+  border-left: 1px solid var(--vscode-tree-indentGuidesStroke, rgba(128, 128, 128, 0.35));
+}
+
+.xml-tag {
+  color: var(--vscode-debugTokenExpression-name, #569cd6);
+}
+
+.xml-attr {
+  color: var(--vscode-debugTokenExpression-type, #4ec9b0);
+}
+
+.xml-value {
+  color: var(--vscode-debugTokenExpression-string, #ce9178);
+}
+
+.xml-other {
+  color: var(--vscode-descriptionForeground);
+}
+
+.md-heading,
+.md-text,
+.md-item,
+.md-row {
+  font-family: var(--vscode-font-family);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.md-heading {
+  margin: 10px 0 4px;
+  font-weight: 600;
+}
+
+.md-text,
+.md-item {
+  margin: 3px 0;
+}
+
+.md-item::before {
+  content: '• ';
+  color: var(--vscode-descriptionForeground);
+}
+
+.md-row {
+  display: flex;
+  gap: 16px;
+  padding: 2px 0;
+  border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
+}
+
+.md-pair {
+  display: grid;
+  grid-template-columns: minmax(10em, max-content) 1fr;
+}
+
+.md-pair .md-cell:first-child {
+  color: var(--vscode-descriptionForeground);
+}
+
+.md-pre,
+.md-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.md-line {
+  min-height: 1.45em;
+}
+
 #status {
   display: flex;
   gap: 16px;

@@ -101,6 +101,11 @@
         "command": "tiffBigtiff.exportView",
         "title": "Export View as PNG…",
         "category": "TIFF"
+      },
+      {
+        "command": "tiffBigtiff.openMetadata",
+        "title": "Open Metadata as Text",
+        "category": "TIFF"
       }
     ],
     "menus": {
@@ -150,6 +155,10 @@
         },
         {
           "command": "tiffBigtiff.exportView",
+          "when": "activeCustomEditorId == 'tiffBigtiff.viewer'"
+        },
+        {
+          "command": "tiffBigtiff.openMetadata",
           "when": "activeCustomEditorId == 'tiffBigtiff.viewer'"
         }
       ]
