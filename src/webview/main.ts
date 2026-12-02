@@ -37,7 +37,7 @@ import {
   type FileInfo,
   type HostToWebview,
   type MainToWorker,
-  type OmeSeriesInfo,
+  type SeriesInfo,
   type PageInfo,
   type PixelWindow,
   type TextTagInfo,
@@ -560,18 +560,18 @@ function setupPages(): void {
       return option;
     }),
   );
-  // An OME-TIFF: its images (series), each with its Z sections and time points, then the pages no image holds.
-  const series = info!.ome?.series ?? [];
-  const others = pages.flatMap((page, i) => (page.ome ? [] : [i]));
+  // Hyperstacks (OME-TIFF images, ImageJ's): each series, with its Z sections and time points, then the pages no series holds.
+  const series = info!.stack?.series ?? [];
+  const others = pages.flatMap((page, i) => (page.plane ? [] : [i]));
   pageGroup.hidden = pages.length < 2 || series.length > 0;
   setOptions(seriesSelect, [
-    ...series.map((s, i): [string, string] => [`s${i}`, `${s.name} (${seriesSize(s)})`]),
+    ...series.map((s, i): [string, string] => [`s${i}`, `${s.name || `Series ${i + 1}`} (${seriesSize(s)})`]),
     ...others.map((i): [string, string] => [`p${i}`, `${pages[i].name ?? `Page ${i + 1}`} (${pages[i].width} × ${pages[i].height})`]),
   ]);
   seriesGroup.hidden = series.length === 0 || series.length + others.length < 2;
 }
 
-function seriesSize(series: OmeSeriesInfo): string {
+function seriesSize(series: SeriesInfo): string {
   const plural = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`;
   return [
     `${series.sizeX} × ${series.sizeY}`,
@@ -581,20 +581,20 @@ function seriesSize(series: OmeSeriesInfo): string {
   ].join(', ');
 }
 
-/** The OME series of a page, if it is a plane of one. */
-function seriesOf(page: PageInfo): OmeSeriesInfo | undefined {
-  return page.ome && info?.ome?.series[page.ome.series];
+/** The series of a page, if it is a plane of a hyperstack. */
+function seriesOf(page: PageInfo): SeriesInfo | undefined {
+  return page.plane && info?.stack?.series[page.plane.series];
 }
 
 /** Shows the series of the page, and where it is in Z and T. */
 function updatePlaneControls(page: PageInfo): void {
   const series = seriesOf(page);
   if (!seriesGroup.hidden) {
-    seriesSelect.value = page.ome ? `s${page.ome.series}` : `p${pageIndex}`;
+    seriesSelect.value = page.plane ? `s${page.plane.series}` : `p${pageIndex}`;
   }
   const controls = [
-    [zGroup, zSlider, zLabel, page.ome?.z ?? 0, series?.sizeZ ?? 1],
-    [tGroup, tSlider, tLabel, page.ome?.t ?? 0, series?.sizeT ?? 1],
+    [zGroup, zSlider, zLabel, page.plane?.z ?? 0, series?.sizeZ ?? 1],
+    [tGroup, tSlider, tLabel, page.plane?.t ?? 0, series?.sizeT ?? 1],
   ] as const;
   for (const [group, slider, label, at, size] of controls) {
     group.hidden = size < 2;
@@ -602,8 +602,11 @@ function updatePlaneControls(page: PageInfo): void {
     slider.value = String(at);
     label.textContent = `${at + 1} / ${size}`;
   }
-  if (series?.zStep && page.ome) {
-    zLabel.textContent += `, ${formatLength(page.ome.z * series.zStep, series.zStep * 10)}`;
+  if (series?.zStep && page.plane) {
+    zLabel.textContent += `, ${formatLength(page.plane.z * series.zStep, series.zStep * 10)}`;
+  }
+  if (series?.timeStep && page.plane) {
+    tLabel.textContent += `, ${formatDuration(page.plane.t * series.timeStep, series.timeStep * 10)}`;
   }
 }
 
@@ -614,10 +617,10 @@ function updatePlaneControls(page: PageInfo): void {
 function goToPlane(z: number, t: number): void {
   const page = currentPage();
   const series = page && seriesOf(page);
-  if (!page?.ome || !series) return;
+  if (!page?.plane || !series) return;
   const zz = Math.max(0, Math.min(series.sizeZ - 1, z));
   const tt = Math.max(0, Math.min(series.sizeT - 1, t));
-  if (zz !== page.ome.z || tt !== page.ome.t) {
+  if (zz !== page.plane.z || tt !== page.plane.t) {
     selectPage(series.firstPage + tt * series.sizeZ + zz, true, true);
   }
 }
@@ -626,9 +629,9 @@ function goToPlane(z: number, t: number): void {
 function stepPlane(delta: number, time: boolean): void {
   const page = currentPage();
   const series = page && seriesOf(page);
-  if (page?.ome && series && (series.sizeZ > 1 || series.sizeT > 1)) {
-    if (time || series.sizeZ === 1) goToPlane(page.ome.z, page.ome.t + delta);
-    else goToPlane(page.ome.z + delta, page.ome.t);
+  if (page?.plane && series && (series.sizeZ > 1 || series.sizeT > 1)) {
+    if (time || series.sizeZ === 1) goToPlane(page.plane.z, page.plane.t + delta);
+    else goToPlane(page.plane.z + delta, page.plane.t);
   } else {
     changePage(delta);
   }
@@ -913,7 +916,9 @@ function pageChannels(page: PageInfo): Channel[] {
   return selectableBands(page).map((sample, i) => {
     const choice = channelChoices[sample];
     const color = choice?.color ?? page.bands[sample]?.color ?? defaultChannelColor(i, page);
-    return { sample, color, range: choice?.range ?? null, visible: !choice?.hidden };
+    // The file's display range, until one is chosen, or dropped (Auto).
+    const range = choice && 'range' in choice ? (choice.range ?? null) : (page.bands[sample]?.range ?? null);
+    return { sample, color, range, visible: !choice?.hidden };
   });
 }
 
@@ -1619,6 +1624,7 @@ function savedChannel(saved: unknown): ChannelChoice | undefined {
     ...(isRgb && { color: [color[0], color[1], color[2]] }),
     ...(hidden === true && { hidden }),
     ...(isRange && { range: [range[0], range[1]] }),
+    ...(range === null && { range: null }),
   };
 }
 
@@ -1728,6 +1734,21 @@ function lengthUnit(metres: number): [string, number] {
 function formatLength(metres: number, scale = metres): string {
   const [unit, f] = lengthUnit(scale);
   return `${formatNumber(Number((metres / f).toPrecision(6)))} ${unit}`;
+}
+
+const TIME_UNITS: [string, number][] = [
+  ['h', 3600],
+  ['min', 60],
+  ['s', 1],
+  ['ms', 1e-3],
+  ['µs', 1e-6],
+  ['ns', 1e-9],
+];
+
+/** A time in the unit that suits it, or that suits `scale` (see formatLength). */
+function formatDuration(seconds: number, scale = seconds): string {
+  const [unit, f] = TIME_UNITS.find(([, f]) => scale >= f) ?? TIME_UNITS[TIME_UNITS.length - 1];
+  return `${formatNumber(Number((seconds / f).toPrecision(6)))} ${unit}`;
 }
 
 /** Where the centre of a pixel is, from the top left corner of the image, in a unit in which a pixel is 0.001 or more. */
@@ -2150,29 +2171,38 @@ function renderInfo(): void {
     if (lines.length) gdalRows.push([bandLabel(page, i), lines.join('\n')]);
   });
   gdalRows.push(...page.gdalItems);
-  // OME-XML: the series of the page, and where the page is in it.
-  const omeRows: [string, string][] = [];
+  // A hyperstack (OME-XML, ImageJ's): the series of the page, and where the page is in it.
+  const stackRows: [string, string][] = [];
   const series = seriesOf(page);
-  if (series && page.ome) {
-    const count = info.ome!.series.length;
-    omeRows.push(['Series', count > 1 ? `${page.ome.series + 1} of ${count}: ${series.name}` : series.name]);
-    omeRows.push(['Size', seriesSize(series)]);
-    if (series.sizeZ > 1 || series.sizeT > 1) omeRows.push(['Plane', `Z ${page.ome.z + 1}, T ${page.ome.t + 1}`]);
-    omeRows.push(['Channels', series.channels.map((name, i) => name || `Channel ${i + 1}`).join(', ')]);
-    omeRows.push(['Dimension order', series.dimensionOrder], ['Pixel type', series.pixelType]);
+  if (series && page.plane) {
+    const count = info.stack!.series.length;
+    const name = series.name || `Series ${page.plane.series + 1}`;
+    if (count > 1 || series.name) stackRows.push(['Series', count > 1 ? `${page.plane.series + 1} of ${count}: ${name}` : name]);
+    stackRows.push(['Size', seriesSize(series)]);
+    if (series.sizeZ > 1 || series.sizeT > 1) stackRows.push(['Plane', `Z ${page.plane.z + 1}, T ${page.plane.t + 1}`]);
+    if (series.channels.some((name) => name)) {
+      stackRows.push(['Channels', series.channels.map((name, i) => name || `Channel ${i + 1}`).join(', ')]);
+    }
+    if (series.sizeC > 1 || series.sizeZ > 1 || series.sizeT > 1) stackRows.push(['Dimension order', series.dimensionOrder]);
+    if (series.pixelType) stackRows.push(['Pixel type', series.pixelType]);
   }
   // Small lengths in the unit of ten of them: 0.5 µm rather than 500 nm.
   const { pixelSize } = page;
-  if (pixelSize) omeRows.push(['Pixel size', `${formatLength(pixelSize.x, pixelSize.x * 10)} × ${formatLength(pixelSize.y, pixelSize.y * 10)}`]);
-  if (series?.zStep) omeRows.push(['Z step', formatLength(series.zStep, series.zStep * 10)]);
-  if (series?.acquired) omeRows.push(['Acquired', series.acquired]);
-  if (info.ome?.note) omeRows.push(['Note', info.ome.note]);
+  if (pixelSize) stackRows.push(['Pixel size', `${formatLength(pixelSize.x, pixelSize.x * 10)} × ${formatLength(pixelSize.y, pixelSize.y * 10)}`]);
+  if (series?.zStep) stackRows.push(['Z step', formatLength(series.zStep, series.zStep * 10)]);
+  if (series?.timeStep) stackRows.push(['Time step', formatDuration(series.timeStep, series.timeStep * 10)]);
+  if (series?.acquired) stackRows.push(['Acquired', series.acquired]);
+  if (page.planeLabel) stackRows.push(['Label', page.planeLabel]);
+  if (series) stackRows.push(...(info.stack!.items ?? []));
+  if (info.stack?.note) stackRows.push(['Note', info.stack.note]);
+  // How values scale: GDAL's metadata (or its tag), or another's (ImageJ's calibration).
+  const gdal = page.gdalItems.length > 0 || page.texts.some((text) => text.tag === 42112);
   infoPanel.replaceChildren(
     ...section('File', fileRows),
     ...section(info.pages.length > 1 ? `Page ${pageIndex + 1}` : 'Image', pageRows),
-    ...(omeRows.length ? section(info.ome ? 'OME-TIFF' : 'Physical size', omeRows) : []),
+    ...(stackRows.length ? section(info.stack?.format ?? 'Physical size', stackRows) : []),
     ...(geoRows.length ? section('Georeferencing', geoRows) : []),
-    ...(gdalRows.length ? section('GDAL metadata', gdalRows) : []),
+    ...(gdalRows.length ? section(gdal ? 'GDAL metadata' : 'Values', gdalRows) : []),
     ...(page.texts.length || page.tags.length ? section('Tags', [...page.texts.map(textRow), ...page.tags]) : []),
   );
 }
@@ -2540,19 +2570,19 @@ histToggle.addEventListener('click', () => setHistogramOpen(!histogramOpen));
 pageSelect.addEventListener('change', () => selectPage(Number(pageSelect.value)));
 seriesSelect.addEventListener('change', () => {
   const value = seriesSelect.value;
-  const series = value.startsWith('s') ? info?.ome?.series[Number(value.slice(1))] : undefined;
+  const series = value.startsWith('s') ? info?.stack?.series[Number(value.slice(1))] : undefined;
   if (!series) {
     selectPage(Number(value.slice(1)));
     return;
   }
   // The same Z section and time point, as far as the series has them.
-  const at = currentPage()?.ome;
+  const at = currentPage()?.plane;
   const z = Math.min(at?.z ?? 0, series.sizeZ - 1);
   const t = Math.min(at?.t ?? 0, series.sizeT - 1);
   selectPage(series.firstPage + t * series.sizeZ + z);
 });
-zSlider.addEventListener('input', () => goToPlane(Number(zSlider.value), currentPage()?.ome?.t ?? 0));
-tSlider.addEventListener('input', () => goToPlane(currentPage()?.ome?.z ?? 0, Number(tSlider.value)));
+zSlider.addEventListener('input', () => goToPlane(Number(zSlider.value), currentPage()?.plane?.t ?? 0));
+tSlider.addEventListener('input', () => goToPlane(currentPage()?.plane?.z ?? 0, Number(tSlider.value)));
 
 toneSelect.addEventListener('change', () => {
   const page = currentPage();

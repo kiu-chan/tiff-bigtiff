@@ -36,6 +36,8 @@ await esbuild.build({
       `export { setJpegXlWasm, canDecodeJpegXlNatively, JpegXlDecoder } from './src/webview/jpegxl.ts';`,
       `export { crc32, crc64, decodeXz, LzmaDecoder } from './src/webview/lzma.ts';`,
       `export { isOmeXml, omeColor, readOme } from './src/webview/ome.ts';`,
+      `export { imageJStack, lutColor, readImageJDescription, readImageJMetadata } from './src/webview/imagej.ts';`,
+      `export { metresPer, planeOrder, secondsPer } from './src/webview/stack.ts';`,
       `export { DecodePool } from './src/webview/pool.ts';`,
     ].join('\n'),
     resolveDir: root,
@@ -974,7 +976,8 @@ await test('aperio_slide.svs: the pyramid, and the thumbnail, label and macro as
 console.log('OME-TIFF');
 await test('ome_czt.ome.tif: each plane of a series is a page, with its channels', () =>
   withFixture('ome_czt.ome.tif', async (tiff) => {
-    const { ome } = tiff.info;
+    const ome = tiff.info.stack;
+    assert.equal(ome.format, 'OME-TIFF');
     assert.deepEqual(
       ome.series.map((s) => [s.name, s.firstPage, s.sizeX, s.sizeY, s.sizeC, s.sizeZ, s.sizeT, s.dimensionOrder]),
       [
@@ -989,7 +992,7 @@ await test('ome_czt.ome.tif: each plane of a series is a page, with its channels
     for (const [t, z] of [[0, 0], [1, 2]]) {
       const page = tiff.pages[t * 4 + z];
       const v = (c, x, y) => 10000 * t + 1000 * z + 100 * c + ((x + 2 * y) % 100);
-      assert.deepEqual(page.info.ome, { series: 0, z, t });
+      assert.deepEqual(page.info.plane, { series: 0, z, t });
       assert.equal(page.info.name, 'Cells');
       assert.equal(page.info.samplesPerPixel, 3);
       assert.deepEqual(page.info.sampleLabels, ['DAPI', 'GFP', 'RFP']);
@@ -1026,7 +1029,7 @@ await test('ome_czt.ome.tif: each plane of a series is a page, with its channels
     assert.match(await lib.readTextTag(page.textImage, 270), /^<\?xml/);
     // The RGB series.
     const overview = tiff.pages[8];
-    assert.deepEqual(overview.info.ome, { series: 1, z: 0, t: 0 });
+    assert.deepEqual(overview.info.plane, { series: 1, z: 0, t: 0 });
     assert.equal(overview.info.colorModel, 'rgb');
     assert.equal(overview.info.name, 'Overview');
   }),
@@ -1034,12 +1037,12 @@ await test('ome_czt.ome.tif: each plane of a series is a page, with its channels
 
 await test('ome_order.ome.tif: planes placed by TiffData, in another dimension order', () =>
   withFixture('ome_order.ome.tif', async (tiff) => {
-    const [series] = tiff.info.ome.series;
+    const [series] = tiff.info.stack.series;
     assert.deepEqual([series.dimensionOrder, series.sizeC, series.sizeZ, series.sizeT, series.acquired], ['XYCTZ', 2, 3, 1, '2026-11-30T09:15:00']);
     assert.equal(tiff.pages.length, 3);
     for (let z = 0; z < 3; z++) {
       const page = tiff.pages[z];
-      assert.deepEqual(page.info.ome, { series: 0, z, t: 0 });
+      assert.deepEqual(page.info.plane, { series: 0, z, t: 0 });
       assert.deepEqual(await lib.readPixel(page, 5, 3), [1000 * z + 8, 1000 * z + 108]);
       // No colours given: the viewer's; a pixel of 250 nm, the same across.
       assert.deepEqual(page.info.bands, [{ name: 'A' }, { name: 'B' }]);
@@ -1050,10 +1053,10 @@ await test('ome_order.ome.tif: planes placed by TiffData, in another dimension o
 
 await test('ome_multifile.ome.tif: planes in another file are not read; the pages of this one are shown', () =>
   withFixture('ome_multifile.ome.tif', async (tiff) => {
-    assert.deepEqual(tiff.info.ome.series, []);
-    assert.match(tiff.info.ome.note, /other files/);
+    assert.deepEqual(tiff.info.stack.series, []);
+    assert.match(tiff.info.stack.note, /other files/);
     assert.equal(tiff.pages.length, 1);
-    assert.equal(tiff.pages[0].info.ome, undefined);
+    assert.equal(tiff.pages[0].info.plane, undefined);
     assert.deepEqual(await lib.readPixel(tiff.pages[0], 3, 3), [7]);
   }),
 );
@@ -1080,6 +1083,175 @@ await test('OME-XML: colours, units, and what is not OME', () => {
   const rgb = lib.readOme('<OME><Image><Pixels DimensionOrder="XYCZT" SizeX="4" SizeY="4" SizeC="3" SizeZ="1" SizeT="1"><Channel SamplesPerPixel="3"/></Pixels></Image></OME>');
   assert.equal(rgb.images[0].sizeC, 1);
   assert.equal(lib.readOme('<GDALMetadata/>'), undefined);
+});
+
+console.log('ImageJ');
+await test('imagej_hyperstack.tif: frames and slices as pages, channels in their LUTs and display ranges', () =>
+  withFixture('imagej_hyperstack.tif', async (tiff) => {
+    const { stack } = tiff.info;
+    assert.equal(stack.format, 'ImageJ');
+    assert.deepEqual(
+      stack.series.map((s) => [s.name, s.firstPage, s.sizeX, s.sizeY, s.sizeC, s.sizeZ, s.sizeT, s.dimensionOrder, s.pixelType]),
+      [['', 0, 32, 24, 3, 4, 2, 'XYCZT', undefined]],
+    );
+    assert.equal(stack.series[0].zStep, 1.5e-6);
+    assert.equal(stack.series[0].timeStep, 0.25);
+    assert.deepEqual(stack.series[0].channels, ['', '', '']);
+    assert.deepEqual(stack.items, [['Mode', 'composite'], ['Objective', '63x'], ['Operator', 'Test']]);
+    assert.equal(stack.note, undefined);
+    assert.equal(tiff.pages.length, 8);
+    for (const [t, z] of [[0, 0], [1, 2]]) {
+      const page = tiff.pages[t * 4 + z];
+      const v = (c, x, y) => 10000 * t + 1000 * z + 100 * c + ((x + 2 * y) % 100);
+      assert.deepEqual(page.info.plane, { series: 0, z, t });
+      assert.equal(page.info.name, undefined);
+      assert.equal(page.info.samplesPerPixel, 3);
+      assert.deepEqual(page.info.sampleLabels, ['C1', 'C2', 'C3']);
+      assert.deepEqual(page.info.bands, [
+        { color: [0, 0, 255], range: [0, 4000] },
+        { color: [0, 255, 0], range: [100, 5000] },
+        { color: [255, 0, 255], range: [200, 6000] },
+      ]);
+      assert.equal(page.info.preferChannels, true);
+      assert.deepEqual(page.info.pixelSize, { x: 0.5e-6, y: 0.5e-6 });
+      assert.equal(page.info.planeLabel, [0, 1, 2].map((c) => `c${c} z${z} t${t}`).join('\n'));
+      assert.deepEqual(await lib.readPixel(page, 30, 17), [0, 1, 2].map((c) => v(c, 30, 17)));
+    }
+    // IJMetadata's Info, as a text of every page (big-endian UTF-16 here).
+    const page = tiff.pages[5];
+    const info = page.info.texts.find((text) => text.tag === 50839);
+    assert.equal(info.label, 'ImageJ info');
+    assert.equal(info.preview, 'Written for the tests\nExposure = 10 ms');
+    assert.equal(await lib.readTextTag(page.textImage, 50839), 'Written for the tests\nExposure = 10 ms');
+  }),
+);
+
+await test('imagej_gray.tif: channels shown one at a time (grayscale mode), slices as pages', () =>
+  withFixture('imagej_gray.tif', async (tiff) => {
+    const [series] = tiff.info.stack.series;
+    assert.deepEqual([series.sizeC, series.sizeZ, series.sizeT, series.zStep], [2, 3, 1, undefined]);
+    assert.deepEqual(tiff.info.stack.items, [['Mode', 'grayscale']]);
+    assert.equal(tiff.pages.length, 3);
+    for (let z = 0; z < 3; z++) {
+      const page = tiff.pages[z];
+      assert.equal(page.info.preferChannels, undefined);
+      assert.equal(page.info.pixelSize, undefined);
+      assert.deepEqual(page.info.bands, [{}, {}]);
+      assert.deepEqual(await lib.readPixel(page, 5, 3), [50 * z + 8, 50 * z + 18]);
+    }
+  }),
+);
+
+await test('imagej_signed16.tif: values calibrated by a straight line, and a pixel size in an escaped unit', () =>
+  withFixture('imagej_signed16.tif', async (tiff) => {
+    assert.equal(tiff.pages.length, 1);
+    const [page] = tiff.pages;
+    assert.deepEqual(page.info.plane, { series: 0, z: 0, t: 0 });
+    // "Gray Value" is no unit.
+    assert.deepEqual(page.info.bands, [{ scale: 1, offset: -32768 }]);
+    assert.deepEqual(page.info.pixelSize, { x: 0.25e-6, y: 0.25e-6 });
+    assert.deepEqual(await lib.readPixel(page, 7, 5), [7 * 100 - 5 * 300 + 32768]);
+  }),
+);
+
+await test('imagej_virtual.tif: a stack whose first image only has an IFD, the others after it', () =>
+  withFixture('imagej_virtual.tif', async (tiff) => {
+    const { stack } = tiff.info;
+    assert.match(stack.note, /Only the first image has an IFD/);
+    assert.deepEqual([stack.series[0].sizeZ, stack.series[0].zStep], [5, 200 * 1e-9]);
+    assert.equal(tiff.pages.length, 5);
+    for (let z = 0; z < 5; z++) {
+      const page = tiff.pages[z];
+      assert.deepEqual(page.info.plane, { series: 0, z, t: 0 });
+      assert.deepEqual(await lib.readPixel(page, 5, 3), [1000 * z + 11]);
+      const region = await lib.readRegion(page, page.images[0], [0, 0, 32, 24], 32, 24);
+      assert.equal(region.data[0][23 * 32 + 31], 1000 * z + ((31 + 46) % 100));
+    }
+  }),
+);
+
+await test('imagej_samples.tif: channels that are the samples of one image, in their LUTs', () =>
+  withFixture('imagej_samples.tif', async (tiff) => {
+    assert.equal(tiff.pages.length, 1);
+    const [page] = tiff.pages;
+    assert.deepEqual(tiff.info.stack.series.map((s) => [s.sizeC, s.sizeZ, s.sizeT]), [[3, 1, 1]]);
+    assert.equal(page.info.preferChannels, true);
+    assert.deepEqual(page.info.sampleLabels, ['C1', 'C2', 'C3']);
+    assert.deepEqual(
+      page.info.bands,
+      [0, 1, 2].map((c) => ({ color: [0, 1, 2].map((k) => (k === c ? 255 : 0)), range: [100 * c, 100 * c + 50] })),
+    );
+    assert.deepEqual(await lib.readPixel(page, 4, 2), [6, 106, 206]);
+  }),
+);
+
+await test('ImageJ descriptions: escapes, plain stacks, orders, RGB, calibrations, LUTs, units', () => {
+  const description = (text) => lib.readImageJDescription(`ImageJ=1.54f\n${text}`);
+  assert.equal(description('unit=\\u00B5m\nvunit=a\\u005cb').get('unit'), 'µm');
+  assert.equal(description('vunit=a\\u005cb').get('vunit'), 'a\\b');
+  assert.equal(lib.readImageJDescription('<OME/>'), undefined);
+  assert.ok(lib.readImageJDescription('SCIFIO=0.46.0\nimages=2'));
+  const gray = { samplesPerPixel: 1, rgb: false, width: 4, height: 3, resolution: {} };
+  const stack = (text, plane = gray, extras = {}) => lib.imageJStack(description(text), extras, plane);
+  // An older plain stack gives its images only: they are slices.
+  assert.deepEqual([stack('images=5').sizeZ, stack('images=5').ifds], [5, [0, 1, 2, 3, 4]]);
+  // Another order: the planes of c + C × (z + Z × t) are at their place in the file.
+  assert.deepEqual(stack('images=6\nchannels=2\nslices=3\norder=zct').ifds, [0, 3, 1, 4, 2, 5]);
+  assert.equal(stack('images=6\nchannels=2\nslices=3\norder=zzt').dimensionOrder, 'XYCZT');
+  assert.equal(stack('channels=0'), undefined);
+  // An RGB picture's samples are its colours, not channels.
+  const rgb = stack('images=2\nchannels=3\nslices=2', { ...gray, samplesPerPixel: 3, rgb: true });
+  assert.deepEqual([rgb.sizeC, rgb.sizeZ, rgb.bands, rgb.channelNames.length, rgb.showChannels], [1, 2, [], 1, false]);
+  // Calibrations: a straight line, other functions (not worked out, nor their unit), a unit alone (floating point).
+  assert.deepEqual(stack('cf=0\nc0=-10\nc1=0.5\nvunit=mV').bands, [{ scale: 0.5, offset: -10, unit: 'mV' }]);
+  assert.deepEqual(stack('cf=0\nc0=0\nc1=1\nvunit=mV').bands, [{ unit: 'mV' }]);
+  assert.deepEqual(stack('cf=1\nc0=1\nc1=2\nc2=3\nvunit=OD').bands, [{}]);
+  assert.deepEqual(stack('vunit=nm').bands, [{}].map(() => ({ unit: 'nm' })));
+  // Lengths and times in ImageJ's units; a pixel, or an unknown unit, gives none.
+  const plane = { ...gray, resolution: { x: 4, y: 2 } };
+  assert.deepEqual(stack('unit=inch', plane).physical, { x: 0.0254 / 4, y: 0.0254 / 2, z: undefined });
+  assert.deepEqual(stack('images=3\nslices=3\nunit=um\nzunit=mm', plane).physical.z, 1e-3);
+  assert.equal(stack('unit=pixel', plane).physical.x, undefined);
+  assert.equal(stack('images=4\nframes=4\nfinterval=2\ntunit=min').timeStep, 120);
+  assert.equal(stack('images=4\nframes=4\nfinterval=2\ntunit=fortnight').timeStep, undefined);
+  // The colour of a LUT: where it ends, unless it gets darker.
+  const lut = (r, g, b) => Uint8Array.from([...r, ...g, ...b]);
+  const up = Array.from({ length: 256 }, (_, i) => i);
+  const flat = new Array(256).fill(0);
+  assert.deepEqual(lib.lutColor(lut(up, up, flat)), [255, 255, 0]);
+  assert.equal(lib.lutColor(lut([...up].reverse(), flat, flat)), undefined);
+  assert.deepEqual([lib.metresPer('micron'), lib.metresPer('Mm'), lib.metresPer('MM'), lib.metresPer('pixel')], [1e-6, 1e6, 1e-3, undefined]);
+  assert.deepEqual([lib.secondsPer('sec'), lib.secondsPer('msec'), lib.secondsPer('hr')], [1, 1e-3, 3600]);
+});
+
+await test('IJMetadata: either byte order, and parts that do not fit are left out', () => {
+  for (const littleEndian of [true, false]) {
+    const utf16 = (text) => {
+      const bytes = new Uint8Array(text.length * 2);
+      const view = new DataView(bytes.buffer);
+      [...text].forEach((ch, i) => view.setUint16(2 * i, ch.charCodeAt(0), littleEndian));
+      return bytes;
+    };
+    const type = (code) => (littleEndian ? [...code].reverse().join('') : code);
+    const header = new Uint8Array(4 + 8 * 3);
+    const view = new DataView(header.buffer);
+    header.set([...(littleEndian ? 'JIJI' : 'IJIJ')].map((c) => c.charCodeAt(0)));
+    [['info', 1], ['rang', 1], ['labl', 2]].forEach(([code, count], i) => {
+      header.set([...type(code)].map((c) => c.charCodeAt(0)), 4 + 8 * i);
+      view.setUint32(8 + 8 * i, count, littleEndian);
+    });
+    const range = new Uint8Array(16);
+    new DataView(range.buffer).setFloat64(0, -1.5, littleEndian);
+    new DataView(range.buffer).setFloat64(8, 2.5, littleEndian);
+    const parts = [header, utf16('Ünïcode'), range, utf16('one'), utf16('two')];
+    const data = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+    parts.reduce((at, part) => (data.set(part, at), at + part.length), 0);
+    const counts = parts.map((part) => part.length);
+    assert.deepEqual(lib.readImageJMetadata(data, counts, littleEndian), { info: 'Ünïcode', ranges: [-1.5, 2.5], labels: ['one', 'two'] });
+    // Cut short: the parts read so far.
+    assert.deepEqual(lib.readImageJMetadata(data.subarray(0, data.length - 2), counts, littleEndian), { info: 'Ünïcode', ranges: [-1.5, 2.5] });
+    assert.deepEqual(lib.readImageJMetadata(data.subarray(0, 8), counts, littleEndian), {});
+  }
 });
 
 console.log('Display');
@@ -1596,7 +1768,7 @@ await test('text tags: their kind, root, length and start, and their whole text'
     assert.equal(software.preview, 'tifffile.py');
     // An OME-TIFF: its three channels, in three IFDs, are one page, which shows the first IFD's texts.
     assert.equal(tiff.pages.length, 1);
-    assert.deepEqual(tiff.info.ome.series.map((s) => [s.name, s.sizeC]), [['cells', 3]]);
+    assert.deepEqual(tiff.info.stack.series.map((s) => [s.name, s.sizeC]), [['cells', 3]]);
     const whole = await lib.readTextTag(tiff.pages[0].images[0], 270);
     assert.equal(whole.length, description.length);
     assert.match(whole, /PhysicalSizeXUnit="µm"/, 'UTF-8 in an ASCII tag');

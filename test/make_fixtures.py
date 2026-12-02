@@ -621,4 +621,47 @@ xml = ome_xml('<Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="
               '</Pixels>')
 tifffile.imwrite(path('ome_multifile.ome.tif'), np.full((24, 32), 7, np.uint8), description=xml, metadata=None, ome=False)
 
+# ---------------------------------------------------------------------------
+# ImageJ hyperstacks. Big-endian, as ImageJ writes them: 2 frames, 4 slices and 3
+# channels, values as in ome_czt; a pixel of 0.5 micron, slices 1.5 apart,
+# frames 0.25 s apart; shown as a composite, each channel in its LUT (blue,
+# green, magenta) and display range; a label for each image, Info and
+# Properties in IJMetadata.
+ij_values = np.moveaxis(ome_values[..., :24, :32], 1, 2)  # TZCYX
+lut = np.zeros((3, 3, 256), np.uint8)
+ramp = np.arange(256, dtype=np.uint8)
+lut[0, 2] = ramp
+lut[1, 1] = ramp
+lut[2, 0] = ramp
+lut[2, 2] = ramp
+tifffile.imwrite(path('imagej_hyperstack.tif'), ij_values, imagej=True, byteorder='>', resolution=(2.0, 2.0), metadata={
+    'axes': 'TZCYX', 'mode': 'composite', 'unit': 'micron', 'spacing': 1.5, 'finterval': 0.25,
+    'LUTs': list(lut), 'Ranges': (0.0, 4000.0, 100.0, 5000.0, 200.0, 6000.0),
+    'Labels': [f'c{c} z{z} t{t}' for t in range(2) for z in range(4) for c in range(3)],
+    'Info': 'Written for the tests\nExposure = 10 ms', 'Properties': {'Objective': '63x', 'Operator': 'Test'}})
+# Two channels shown one at a time (tifffile's default mode, grayscale) in 3 slices: a plain uint8 stack, little-endian.
+iz, ic, iy, ix = np.mgrid[0:3, 0:2, 0:24, 0:32]
+tifffile.imwrite(path('imagej_gray.tif'), (50 * iz + 10 * ic + (ix + iy) % 10).astype(np.uint8), imagej=True, metadata={'axes': 'ZCYX'})
+# Signed 16-bit values as ImageJ stores them: unsigned, calibrated by a straight line (-32768 + 1 x); a pixel of 0.25 µm
+# (the unit escaped).
+signed = (ix[0, 0] * 100 - iy[0, 0] * 300).astype(np.int32)
+tifffile.imwrite(path('imagej_signed16.tif'), (signed + 32768).astype(np.uint16), imagej=True, resolution=(4.0, 4.0), metadata={
+    'cf': 0, 'c0': -32768, 'c1': 1, 'vunit': 'Gray Value', 'unit': '\\u00B5m'})
+# A stack with an IFD for its first image only, as ImageJ writes stacks of more than 4 GB: the other 4 follow its data.
+vz, vy, vx = np.mgrid[0:5, 0:24, 0:32]
+virtual = (1000 * vz + (vx + 2 * vy) % 100).astype('>u2')
+tifffile.imwrite(path('imagej_virtual.tif'), virtual[0], byteorder='>', metadata=None,
+                 description='ImageJ=1.54f\nimages=5\nslices=5\nunit=nm\nspacing=200\nloop=false\nmin=0.0\nmax=4100.0\n')
+with open(path('imagej_virtual.tif'), 'ab') as f:
+    f.write(virtual[1:].tobytes())
+# Channels as the samples of each image (ImageJ's 16-bit RGB, Bio-Formats'), shown as a composite in their LUTs.
+sy, sx = np.mgrid[0:24, 0:32]
+samples = np.stack([(100 * c + sx + sy).astype(np.uint16) for c in range(3)])
+rgb_lut = np.zeros((3, 3, 256), np.uint8)
+for c in range(3):
+    rgb_lut[c, c] = ramp
+tifffile.imwrite(path('imagej_samples.tif'), samples, photometric='minisblack', planarconfig='separate', metadata=None,
+                 description='ImageJ=1.54f\nchannels=3\nmode=composite\n',
+                 extratags=tifffile.tifffile.imagej_metadata_tag({'LUTs': list(rgb_lut), 'Ranges': (0.0, 50.0, 100.0, 150.0, 200.0, 250.0)}, '<'))
+
 print('fixtures written to', OUT)

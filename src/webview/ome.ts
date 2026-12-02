@@ -5,8 +5,9 @@
  * a pixel. After the OME-TIFF specification and OME schema 2016-06.
  */
 import { parseXml, type XmlElement, type XmlNode } from '../shared/xml';
+import { metresPer, planeOrder, secondsPer, type StackImage } from './stack';
 
-export interface OmeChannel {
+interface OmeChannel {
   name?: string;
   /** Its colour, where given (Color, a signed 32-bit RGBA integer). */
   color?: [number, number, number];
@@ -14,39 +15,11 @@ export interface OmeChannel {
   samplesPerPixel: number;
 }
 
-/** An OME image: a series of planes, one per channel, Z section and time point. */
-export interface OmeImage {
-  name: string;
-  sizeX: number;
-  sizeY: number;
-  /** Channels, as stored in planes (an RGB channel is one plane of three samples). */
-  sizeC: number;
-  sizeZ: number;
-  sizeT: number;
-  dimensionOrder: string;
-  pixelType: string;
-  /** Size of a pixel, and the distance between Z sections, in metres, where given. */
-  physical: { x?: number; y?: number; z?: number };
-  /** One per stored channel (sizeC); names and colours where the file gives them. */
-  channels: OmeChannel[];
-  /** The IFD of each plane, at (c + sizeC × (z + sizeZ × t)): -1 where it is in another file or not given. */
-  ifds: number[];
-  acquired?: string;
-}
-
 export interface OmeMetadata {
-  images: OmeImage[];
+  images: StackImage[];
   /** Whether some planes are in other files (a multi-file OME-TIFF), or all metadata is (BinaryOnly). */
   elsewhere: boolean;
 }
-
-/** Metres in a unit of length of OME (UnitsLength); pixels and reference frames have none. */
-const METRES: Record<string, number> = {
-  Ym: 1e24, Zm: 1e21, Em: 1e18, Pm: 1e15, Tm: 1e12, Gm: 1e9, Mm: 1e6, km: 1e3, hm: 1e2, dam: 10, m: 1, dm: 0.1,
-  cm: 1e-2, mm: 1e-3, 'µm': 1e-6, 'μm': 1e-6, um: 1e-6, nm: 1e-9, pm: 1e-12, fm: 1e-15, am: 1e-18, zm: 1e-21, ym: 1e-24,
-  'Å': 1e-10, thou: 2.54e-5, li: 2.54e-3 / 1.2, in: 0.0254, ft: 0.3048, yd: 0.9144, mi: 1609.344,
-  ua: 149597870700, ly: 9460730472580800, pc: 3.0856775814913673e16, pt: 0.0254 / 72,
-};
 
 /** The name of an element without its namespace prefix. */
 function localName(element: XmlElement): string {
@@ -80,7 +53,14 @@ function text(element: XmlElement): string {
 /** A length in metres, from a value and its unit (micrometres by default). */
 function length(element: XmlElement, name: string): number | undefined {
   const value = Number(attribute(element, name));
-  const unit = METRES[attribute(element, `${name}Unit`) ?? 'µm'];
+  const unit = metresPer(attribute(element, `${name}Unit`) ?? 'µm');
+  return Number.isFinite(value) && value > 0 && unit ? value * unit : undefined;
+}
+
+/** A time in seconds, from a value and its unit (seconds by default). */
+function time(element: XmlElement, name: string): number | undefined {
+  const value = Number(attribute(element, name));
+  const unit = secondsPer(attribute(element, `${name}Unit`) ?? 's');
   return Number.isFinite(value) && value > 0 && unit ? value * unit : undefined;
 }
 
@@ -107,7 +87,7 @@ export function readOme(xml: string, fileName?: string): OmeMetadata | undefined
   if (!root) return undefined;
   const uuid = attribute(root, 'UUID');
   let elsewhere = elements(root.children, 'BinaryOnly').length > 0;
-  const images: OmeImage[] = [];
+  const images: StackImage[] = [];
   /** IFDs taken so far, for images that do not say where their planes are. */
   let nextIfd = 0;
   for (const image of elements(root.children, 'Image')) {
@@ -127,23 +107,9 @@ export function readOme(xml: string, fileName?: string): OmeMetadata | undefined
     channels.length = sizeC;
     const sizeZ = count(pixels, 'SizeZ');
     const sizeT = count(pixels, 'SizeT');
-    const order = /^XY([ZCT])([ZCT])([ZCT])$/.exec(attribute(pixels, 'DimensionOrder') ?? '');
-    const dims = order && new Set(order.slice(1)).size === 3 ? order.slice(1) : ['Z', 'C', 'T'];
-    const sizes: Record<string, number> = { C: sizeC, Z: sizeZ, T: sizeT };
+    const dimensionOrder = attribute(pixels, 'DimensionOrder') ?? '';
     const planes = sizeC * sizeZ * sizeT;
-    /** The plane at a position of the dimension order, as (c, z, t). */
-    const planeAt = (p: number) => {
-      const at: Record<string, number> = {};
-      for (const dim of dims) {
-        at[dim] = p % sizes[dim];
-        p = Math.floor(p / sizes[dim]);
-      }
-      return at.C + sizeC * (at.Z + sizeZ * at.T);
-    };
-    const positionOf = (c: number, z: number, t: number) => {
-      const at: Record<string, number> = { C: c, Z: z, T: t };
-      return at[dims[0]] + sizes[dims[0]] * (at[dims[1]] + sizes[dims[1]] * at[dims[2]]);
-    };
+    const { planeAt, positionOf } = planeOrder(dimensionOrder, sizeC, sizeZ, sizeT);
 
     const ifds = new Array<number>(planes).fill(-1);
     const tiffData = elements(pixels.children, 'TiffData');
@@ -168,17 +134,25 @@ export function readOme(xml: string, fileName?: string): OmeMetadata | undefined
     }
     nextIfd = ifds.reduce((next, ifd) => Math.max(next, ifd + 1), nextIfd);
     const acquired = elements(image.children, 'AcquisitionDate')[0];
+    // The samples of a plane's page: its channels, or the samples of its one channel (RGB: nothing said of them).
+    const samples = sizeC > 1 || channels[0].samplesPerPixel === 1 ? channels : [];
     images.push({
-      name: attribute(image, 'Name') ?? '',
+      name: attribute(image, 'Name') || undefined,
       sizeX: count(pixels, 'SizeX'),
       sizeY: count(pixels, 'SizeY'),
       sizeC,
       sizeZ,
       sizeT,
-      dimensionOrder: attribute(pixels, 'DimensionOrder') ?? '',
-      pixelType: attribute(pixels, 'Type') ?? '',
+      dimensionOrder,
+      pixelType: attribute(pixels, 'Type'),
       physical: { x: length(pixels, 'PhysicalSizeX'), y: length(pixels, 'PhysicalSizeY'), z: length(pixels, 'PhysicalSizeZ') },
-      channels,
+      timeStep: time(pixels, 'TimeIncrement'),
+      channelNames: channels.map((channel) => channel.name ?? ''),
+      bands: samples.map((channel) => ({
+        ...(channel.name && { name: channel.name }),
+        ...(channel.color && { color: channel.color }),
+      })),
+      showChannels: true,
       ifds,
       acquired: (acquired && text(acquired)) || undefined,
     });

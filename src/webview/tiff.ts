@@ -14,9 +14,9 @@ import {
   type BandInfo,
   type LatLonConversion,
   type LevelInfo,
-  type OmeInfo,
-  type OmeSeriesInfo,
   type PageInfo,
+  type SeriesInfo,
+  type StackInfo,
   type PixelWindow,
   type TextTagInfo,
 } from '../shared/protocol';
@@ -28,8 +28,10 @@ import { canDecodeJpegScaled, JpegDecoder, usesNativeJpeg } from './jpeg';
 import { Jpeg2000Decoder } from './jpeg2000';
 import { describeUnsupportedJpegXl, JPEGXL_COMPRESSIONS, JpegXlDecoder } from './jpegxl';
 import { LzmaDecoder } from './lzma';
-import { isOmeXml, readOme, type OmeImage } from './ome';
+import { imageJStack, readImageJDescription, readImageJMetadata } from './imagej';
+import { isOmeXml, readOme } from './ome';
 import { LzwDecoder } from './lzw';
+import type { StackImage } from './stack';
 import type { MessageSource } from './messageSource';
 
 type Sample = ArrayLike<number> & { [index: number]: number };
@@ -77,6 +79,8 @@ const enum Tag {
   GeoDoubleParams = 34736,
   GeoAsciiParams = 34737,
   GdalMetadata = 42112,
+  IJMetadataByteCounts = 50838,
+  IJMetadata = 50839,
 }
 
 const COMPRESSION_NAMES: Record<number, string> = {
@@ -187,6 +191,7 @@ const TEXT_TAGS: [Tag, string][] = [
   [Tag.Copyright, 'Copyright'],
   [Tag.XMP, 'XMP'],
   [Tag.GdalMetadata, 'GDAL metadata'],
+  [Tag.IJMetadata, 'ImageJ info'],
 ];
 
 /** Typed arrays use the platform's byte order: little-endian everywhere VS Code runs. */
@@ -408,10 +413,13 @@ async function tagValue(image: GeoTIFFImage, id: number): Promise<unknown> {
 
 /**
  * The text of a text tag, trimmed: ASCII (read as UTF-8, which is what writers
- * of non-ASCII text use), or UTF-8 bytes, as XMP is stored. Undefined if the
- * image has no such text.
+ * of non-ASCII text use), or UTF-8 bytes, as XMP is stored; of IJMetadata, its
+ * Info. Undefined if the image has no such text.
  */
 export async function readTextTag(image: GeoTIFFImage, tag: number): Promise<string | undefined> {
+  if (tag === Tag.IJMetadata) {
+    return (await readImageJExtras(image))?.info?.trim() || undefined;
+  }
   const value = await tagValue(image, tag);
   let text: string | undefined;
   if (typeof value === 'string') {
@@ -422,6 +430,15 @@ export async function readTextTag(image: GeoTIFFImage, tag: number): Promise<str
   // NULs end ASCII values, and separate the strings of one with several.
   text = text?.replace(/\0+$/, '').replace(/\0+/g, '\n').trim();
   return text || undefined;
+}
+
+/** What ImageJ keeps in an image's IJMetadata tag, if it has one. */
+async function readImageJExtras(image: GeoTIFFImage) {
+  const data = await tagValue(image, Tag.IJMetadata);
+  const counts = toArray(await tagValue(image, Tag.IJMetadataByteCounts));
+  if (data === undefined || counts.length === 0) return undefined;
+  const bytes = data instanceof Uint8Array ? data : Uint8Array.from(toArray(data));
+  return readImageJMetadata(bytes, counts, (image as unknown as { littleEndian: boolean }).littleEndian);
 }
 
 function toArray(value: unknown): number[] {
@@ -515,8 +532,9 @@ export async function openTiff(source: MessageSource, fileName?: string): Promis
     }),
   );
 
-  const ome = await omePages(pages, fileName);
-  const shown = ome?.pages ?? pages;
+  const stack = await readStack(pages, fileName, source.fileSize);
+  const stacked = stack && stackPages(pages, stack);
+  const shown = stacked?.pages ?? pages;
   const t = tiff as unknown as { bigTiff: boolean; littleEndian: boolean };
   return {
     tiff,
@@ -527,51 +545,182 @@ export async function openTiff(source: MessageSource, fileName?: string): Promis
       fileSize: source.fileSize,
       ifdCount,
       pages: shown.map((p) => p.info),
-      ...(ome && { ome: ome.info }),
+      ...(stacked && { stack: stacked.info }),
     },
   };
 }
 
-/**
- * The pages of an OME-TIFF: those of each plane (Z section and time point) of
- * each of its images, with their channels, in order of time, then of Z; then the
- * pages of the file that no image holds. Undefined if the file is not OME-TIFF.
- * An image whose planes are not all in this file, or do not match, is not shown
- * as such: its IFDs stay pages of their own.
- */
-async function omePages(pages: Page[], fileName?: string): Promise<{ pages: Page[]; info: OmeInfo } | undefined> {
+/** The value of a rational tag, if it has one. */
+function rational(value: unknown): number | undefined {
+  const [numerator, denominator] = toArray(value);
+  return numerator !== undefined && denominator ? numerator / denominator : numerator;
+}
+
+/** What a file's metadata says of its hyperstacks (OME-XML, or ImageJ's description), and the pages their planes can be. */
+interface Stack {
+  format: StackInfo['format'];
+  images: StackImage[];
+  /** The page of IFD 0, whose description the metadata is. */
+  first: Page;
+  /** The page of each plane's IFD (ImageJ: of each image). */
+  planes: Map<number, Page>;
+  note?: string;
+  items?: [string, string][];
+}
+
+/** The hyperstacks of a file, in the description of its first IFD; undefined if it has none. */
+async function readStack(pages: Page[], fileName: string | undefined, fileSize: number): Promise<Stack | undefined> {
   const first = pages.find((page) => page.info.ifd === 0);
   const description = first && (await readTextTag(first.images[0], Tag.ImageDescription));
-  const metadata = description && isOmeXml(description) ? readOme(description, fileName) : undefined;
-  if (!first || !metadata) {
+  if (!first || !description) {
     return undefined;
   }
-  const byIfd = new Map(pages.map((page) => [page.info.ifd, page]));
+  const planes = new Map(pages.map((page) => [page.info.ifd, page]));
+  if (isOmeXml(description)) {
+    const metadata = readOme(description, fileName);
+    return (
+      metadata && {
+        format: 'OME-TIFF',
+        images: metadata.images,
+        first,
+        planes,
+        ...(metadata.elsewhere && {
+          note: 'Some planes are in other files (a multi-file OME-TIFF), which are not read: the images they belong to are shown as the pages of this file.',
+        }),
+      }
+    );
+  }
+  const values = readImageJDescription(description);
+  if (!values) {
+    return undefined;
+  }
+  const image = first.images[0];
+  const extras = (await readImageJExtras(image)) ?? {};
+  const stack = imageJStack(values, extras, {
+    samplesPerPixel: first.info.samplesPerPixel,
+    rgb: first.kind === 'rgb' && first.bits === 8,
+    width: first.info.width,
+    height: first.info.height,
+    resolution: { x: rational(await tagValue(image, Tag.XResolution)), y: rational(await tagValue(image, Tag.YResolution)) },
+  });
+  if (!stack) {
+    return undefined;
+  }
+  const mode = values.get('mode');
+  const items: [string, string][] = [...(mode ? [['Mode', mode] as [string, string]] : []), ...(extras.properties ?? [])];
+  let note: string | undefined;
+  const count = stack.ifds.length;
+  if (count > 1 && pages.length === 1 && first.images.length === 1) {
+    // ImageJ writes stacks of more than 4 GB with an IFD for the first image only.
+    const virtual = await virtualPlanes(first, count, fileSize);
+    if (virtual) {
+      virtual.forEach((page, k) => planes.set(k + 1, page));
+      note = 'Only the first image has an IFD (as ImageJ writes stacks of more than 4 GB): the others are read from where each one before ends.';
+    }
+  }
+  return { format: 'ImageJ', images: [stack], first, planes, ...(note && { note }), ...(items.length && { items }) };
+}
+
+/**
+ * The images of a stack after its first, where only the first has an IFD (as
+ * ImageJ writes stacks over 4 GB): each is stored as the first is, right after
+ * the one before. Undefined unless the first is uncompressed, in strips stored
+ * one after another, and the others end within the file.
+ */
+async function virtualPlanes(page: Page, count: number, fileSize: number): Promise<Page[] | undefined> {
+  const image = page.images[0];
+  if (image.isTiled || Number((await tagValue(image, Tag.Compression)) ?? 1) !== 1) {
+    return undefined;
+  }
+  const offsets = toArray(await tagValue(image, Tag.StripOffsets));
+  const counts = toArray(await tagValue(image, Tag.StripByteCounts));
+  const { width, height, samplesPerPixel, bitsPerSample } = page.info;
+  const planar = image.planarConfiguration === 2;
+  const bytes = planar
+    ? bitsPerSample.reduce((sum, bits) => sum + Math.ceil((width * bits) / 8) * height, 0)
+    : Math.ceil((width * bitsPerSample.reduce((sum, bits) => sum + bits, 0)) / 8) * height;
+  const stored = counts.reduce((sum, c) => sum + c, 0);
+  if (
+    offsets.length === 0 ||
+    offsets.length !== counts.length ||
+    stored !== bytes ||
+    offsets.some((offset, i) => i > 0 && offset !== offsets[i - 1] + counts[i - 1]) ||
+    offsets[0] + count * bytes > fileSize ||
+    (planar && bitsPerSample.length !== samplesPerPixel)
+  ) {
+    return undefined;
+  }
+  // A directory and an image like the first one's, but for where the strips are.
+  const fd = image.getFileDirectory() as unknown as {
+    constructor: new (...args: unknown[]) => unknown;
+    actualizedFields: Map<number, unknown>;
+    deferredFields: Map<number, unknown>;
+    deferredArrays: Map<number, unknown>;
+  };
+  const first = image as unknown as {
+    constructor: new (...args: unknown[]) => GeoTIFFImage;
+    littleEndian: boolean;
+    tiles: unknown;
+    source: unknown;
+  };
+  return Array.from({ length: count - 1 }, (_, k): Page => {
+    const actualized = new Map(fd.actualizedFields);
+    const deferredFields = new Map(fd.deferredFields);
+    const deferredArrays = new Map(fd.deferredArrays);
+    for (const tag of [Tag.StripOffsets, Tag.StripByteCounts]) {
+      deferredFields.delete(tag);
+      deferredArrays.delete(tag);
+    }
+    actualized.set(Tag.StripOffsets, Float64Array.from(offsets, (offset) => offset + (k + 1) * bytes));
+    actualized.set(Tag.StripByteCounts, Float64Array.from(counts));
+    const directory = new fd.constructor(actualized, deferredFields, deferredArrays, 0);
+    const plane = new first.constructor(directory, first.littleEndian, first.tiles !== null, first.source);
+    if (choppedImages.has(image)) choppedImages.add(plane);
+    return {
+      ...page,
+      info: { ...page.info, levels: page.info.levels.map((level) => ({ ...level })) },
+      images: [plane],
+      sampleStats: new Map(),
+      jointStats: undefined,
+      overview: undefined,
+    };
+  });
+}
+
+/**
+ * The pages of a file with hyperstacks (OME-TIFF images, an ImageJ hyperstack):
+ * those of each plane (Z section and time point) of each image, with its
+ * channels, in order of time, then of Z; then the pages that no image holds. An
+ * image whose planes are not all in this file, or do not match, is not shown as
+ * such: its IFDs stay pages of their own.
+ */
+function stackPages(pages: Page[], stack: Stack): { pages: Page[]; info: StackInfo } {
   const used = new Set<Page>();
   const shown: Page[] = [];
-  const series: OmeSeriesInfo[] = [];
+  const series: SeriesInfo[] = [];
   let skipped = 0;
-  for (const image of metadata.images) {
-    const planes = image.ifds.map((ifd) => byIfd.get(ifd));
+  for (const image of stack.images) {
+    const planes = image.ifds.map((ifd) => stack.planes.get(ifd));
     if (planes.some((plane) => !plane || used.has(plane)) || !planesMatch(planes as Page[], image)) {
       skipped++;
       continue;
     }
     const index = series.length;
-    const name = image.name || `Series ${index + 1}`;
+    const name = image.name ?? (stack.format === 'OME-TIFF' ? `Series ${index + 1}` : '');
     series.push({
       name,
       firstPage: shown.length,
       sizeX: image.sizeX,
       sizeY: image.sizeY,
-      sizeC: image.sizeC,
+      sizeC: image.channelNames.length,
       sizeZ: image.sizeZ,
       sizeT: image.sizeT,
       dimensionOrder: image.dimensionOrder,
-      pixelType: image.pixelType,
-      zStep: image.physical.z,
-      channels: image.channels.map((c) => c.name ?? ''),
-      acquired: image.acquired,
+      ...(image.pixelType && { pixelType: image.pixelType }),
+      ...(image.physical.z && { zStep: image.physical.z }),
+      ...(image.timeStep && { timeStep: image.timeStep }),
+      channels: image.channelNames,
+      ...(image.acquired && { acquired: image.acquired }),
     });
     const { x, y } = image.physical;
     // One contrast for the whole series, from the statistics of the first plane shown, as Z and T change.
@@ -581,30 +730,37 @@ async function omePages(pages: Page[], fileName?: string): Promise<{ pages: Page
         const at = image.sizeC * (z + image.sizeZ * t);
         const channels = planes.slice(at, at + image.sizeC) as Page[];
         channels.forEach((plane) => used.add(plane));
-        const page = channels.length === 1 ? channels[0] : channelsPage(channels, image);
+        const page = channels.length === 1 ? withBands(channels[0], image) : channelsPage(channels, image);
+        const labels = [...new Set(image.labels?.slice(at, at + image.sizeC).filter((label) => label))];
         Object.assign(page.info, {
-          name,
-          ome: { series: index, z, t },
-          texts: first.info.texts,
+          ...(name && { name }),
+          plane: { series: index, z, t },
+          texts: stack.first.info.texts,
           ...((x || y) && { pixelSize: { x: x ?? y!, y: y ?? x! } }),
+          ...(labels.length && { planeLabel: labels.join('\n') }),
         });
-        page.textImage = first.images[0];
+        page.textImage = stack.first.images[0];
         page.sampleStats = stats;
         shown.push(page);
       }
     }
   }
   shown.push(...pages.filter((page) => !used.has(page)));
-  const note = metadata.elsewhere
-    ? 'Some planes are in other files (a multi-file OME-TIFF), which are not read: the images they belong to are shown as the pages of this file.'
-    : skipped
-      ? 'Some images do not match the pages of this file: they are shown as its pages.'
-      : undefined;
-  return { pages: shown, info: { series, ...(note && { note }) } };
+  const note =
+    stack.note ??
+    (skipped
+      ? stack.format === 'ImageJ'
+        ? 'The images of the file do not make the hyperstack its description says: they are shown as its pages.'
+        : 'Some images do not match the pages of this file: they are shown as its pages.'
+      : undefined);
+  return {
+    pages: shown,
+    info: { format: stack.format, series, ...(note && { note }), ...(stack.items && { items: stack.items }) },
+  };
 }
 
-/** Whether pages can be the planes of an OME image: its size, the same samples, one each if there are several channels. */
-function planesMatch(planes: Page[], image: OmeImage): boolean {
+/** Whether pages can be the planes of an image: its size, the same samples, one each if there are several channels. */
+function planesMatch(planes: Page[], image: StackImage): boolean {
   const [first] = planes;
   return planes.every(
     (plane) =>
@@ -616,8 +772,23 @@ function planesMatch(planes: Page[], image: OmeImage): boolean {
   );
 }
 
-/** A page whose samples are the channels of an OME plane: the samples of other pages (one each), read together. */
-function channelsPage(channels: Page[], image: OmeImage): Page {
+/** The page of a plane that is a Z section of an image on its own, with what the metadata says of its samples. */
+function withBands(page: Page, image: StackImage): Page {
+  const { info } = page;
+  if (image.bands.length === info.samplesPerPixel) {
+    info.bands = image.bands.map((band, i) => ({ ...info.bands[i], ...band }));
+    // Channels without a name are C1, C2, … as ImageJ calls them.
+    const channels = info.samplesPerPixel > 1 && image.channelNames.length === info.samplesPerPixel;
+    image.bands.forEach((band, i) => {
+      if (band.name || channels) info.sampleLabels[i] = band.name ?? `C${i + 1}`;
+    });
+    if (info.samplesPerPixel > 1 && image.showChannels) info.preferChannels = true;
+  }
+  return page;
+}
+
+/** A page whose samples are the channels of a plane: the samples of other pages (one each), read together. */
+function channelsPage(channels: Page[], image: StackImage): Page {
   const [first] = channels;
   // The pyramid levels that every channel has, of the same size.
   let levels = first.images.length;
@@ -626,6 +797,7 @@ function channelsPage(channels: Page[], image: OmeImage): Page {
     while (k < levels && k < channel.images.length && sameSize(channel.images[k], first.images[k])) k++;
     levels = k;
   }
+  const bands = channels.map((channel, i) => ({ ...channel.info.bands[0], ...image.bands[i] }));
   const info: PageInfo = {
     ...first.info,
     samplesPerPixel: channels.length,
@@ -635,17 +807,15 @@ function channelsPage(channels: Page[], image: OmeImage): Page {
     hasAlpha: channels.some((channel) => channel.info.hasAlpha),
     masked: channels.some((channel) => channel.info.masked) || undefined,
     levels: first.info.levels.slice(0, levels),
-    sampleLabels: image.channels.map((channel, i) => channel.name ?? `S${i}`),
-    bands: image.channels.map((channel) => ({
-      ...(channel.name && { name: channel.name }),
-      ...(channel.color && { color: channel.color }),
-    })),
+    sampleLabels: bands.map((band, i) => band.name ?? `C${i + 1}`),
+    bands,
     gdalItems: [],
-    preferChannels: true,
+    preferChannels: image.showChannels,
     unsupported: channels.find((channel) => channel.info.unsupported)?.info.unsupported,
   };
   if (!info.masked) delete info.masked;
   if (!info.unsupported) delete info.unsupported;
+  if (!info.preferChannels) delete info.preferChannels;
   return {
     info,
     images: first.images.slice(0, levels),

@@ -688,6 +688,69 @@ await test('OME-TIFF: series, Z and T, channels in their colours, a scale bar an
   assertNoLogs();
 });
 
+await test('ImageJ: a hyperstack in its LUTs and display ranges, frames in seconds, calibrated values', async () => {
+  await open('imagej_hyperstack.tif');
+  await stable();
+  const key = (k, shiftKey = false) => browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: '${k}', shiftKey: ${shiftKey}, bubbles: true }))`);
+  const v = (t, z, c, x, y) => 10000 * t + 1000 * z + 100 * c + ((x + 2 * y) % 100);
+  // One series, without a name: neither pages nor series to choose.
+  assert.deepEqual([await isHidden('pageGroup'), await isHidden('seriesGroup')], [true, true]);
+  assert.deepEqual([await text('zLabel'), await text('tLabel')], ['1 / 4, 0 µm', '1 / 2, 0 s']);
+  // A composite: channels, in the colours of their LUTs (blue, green, magenta), each in its display range.
+  assert.equal(await browser.evaluate(`document.getElementById('bands').value`), 'channels');
+  const { pos, values } = await readout();
+  const [x, y] = position(pos);
+  assert.deepEqual(values, [0, 1, 2].map((c) => v(0, 0, c, x, y)));
+  assert.match(await text('statusValue'), /^C1 \d+ {2}C2 \d+ {2}C3 \d+$/, 'channels without names, as ImageJ calls them');
+  const m = (x + 2 * y) % 100;
+  const [b, g, r] = [m / 4000, m / 4900, m / 5800].map((f) => f * 255);
+  assertClose((await centre()).slice(0, 3), [r, g, Math.min(255, b + r)], 1, 'in the display ranges');
+  // The panel shows channel 1's range, which Auto drops for the contrast mode.
+  await browser.evaluate(`document.getElementById('histToggle').click()`);
+  await browser.waitFor(`document.getElementById('statsList').children.length > 0`);
+  assert.deepEqual(
+    await browser.evaluate(`['rangeMin', 'rangeMax'].map((id) => document.getElementById(id).value).concat(document.getElementById('rangeAuto').disabled)`),
+    ['0', '4000', false],
+  );
+  await browser.evaluate(`document.getElementById('rangeAuto').click()`);
+  await stable();
+  assert.equal(await browser.evaluate(`document.getElementById('rangeAuto').disabled`), true);
+  assert.notEqual(await browser.evaluate(`document.getElementById('rangeMax').value`), '4000');
+  assert.ok((await centre())[2] > Math.min(255, b + r) + 20, 'channel 1 brighter in its own min-max');
+
+  // Frames 0.25 s apart.
+  await key('PageDown', true);
+  await stable();
+  assert.deepEqual([await text('zLabel'), await text('tLabel')], ['1 / 4, 0 µm', '2 / 2, 0.25 s']);
+  assert.deepEqual((await readout()).values, [0, 1, 2].map((c) => v(1, 0, c, x, y)));
+  await browser.evaluate(`document.getElementById('infoToggle').click()`);
+  const info = () =>
+    browser.evaluate(`Object.fromEntries(Array.from(document.querySelectorAll('#info dt'), (dt) => [dt.textContent, dt.nextElementSibling.textContent]))`);
+  const rows = await info();
+  assert.equal(rows.Series, undefined);
+  assert.equal(rows.Size, '32 × 24, 3 channels, 4 Z, 2 T');
+  assert.equal(rows.Plane, 'Z 1, T 2');
+  assert.equal(rows['Dimension order'], 'XYCZT');
+  assert.equal(rows['Pixel size'], '0.5 µm × 0.5 µm');
+  assert.equal(rows['Z step'], '1.5 µm');
+  assert.equal(rows['Time step'], '0.25 s');
+  assert.equal(rows.Label, 'c0 z0 t1\nc1 z0 t1\nc2 z0 t1');
+  assert.deepEqual([rows.Mode, rows.Objective, rows.Operator], ['composite', '63x', 'Test']);
+  assert.match(rows['ImageJ info'], /^Written for the tests/);
+  assert.ok((await browser.evaluate(`Array.from(document.querySelectorAll('#info h3'), (h) => h.textContent)`)).includes('ImageJ'));
+
+  // Signed 16-bit values, stored unsigned and calibrated: read as what they are.
+  await open('imagej_signed16.tif');
+  await stable();
+  const signed = await readout();
+  const [sx, sy] = position(signed.pos);
+  assert.equal(await text('statusValue'), `Value: ${100 * sx - 300 * sy} (stored ${100 * sx - 300 * sy + 32768})`);
+  assert.equal(await text('statusGeo'), `${(sx + 0.5) * 0.25}, ${(sy + 0.5) * 0.25} µm`);
+  assert.equal((await info())['Band 1'], 'Scale 1\nOffset -32768');
+  assert.ok((await browser.evaluate(`Array.from(document.querySelectorAll('#info h3'), (h) => h.textContent)`)).includes('Values'));
+  assertNoLogs();
+});
+
 await test('the default colour map and contrast come from the settings', async () => {
   const settings = `&settings=${encodeURIComponent(JSON.stringify({ defaultColormap: 'magma', defaultContrast: 'full' }))}`;
   await open('multiband_u16.tif', settings);

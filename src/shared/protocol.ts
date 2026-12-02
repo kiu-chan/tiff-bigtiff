@@ -200,20 +200,24 @@ export interface PageInfo {
   tags: [string, string][];
   /** Decoding problem detected up front (e.g. unsupported compression). */
   unsupported?: string;
-  /** Where it is in an OME-TIFF image: the series (of FileInfo.ome), its Z section and its time point. */
-  ome?: { series: number; z: number; t: number };
-  /** The size of a pixel, in metres, where the file gives it (OME-TIFF). */
+  /** Where it is in a hyperstack (an OME-TIFF image, ImageJ's): the series (of FileInfo.stack), its Z section and its time point. */
+  plane?: { series: number; z: number; t: number };
+  /** The label of the plane, or of each of its channels on a line of its own (ImageJ's), where given. */
+  planeLabel?: string;
+  /** The size of a pixel, in metres, where the file gives it (OME-TIFF, ImageJ). */
   pixelSize?: { x: number; y: number };
   /** Whether its samples are best shown as channels, each in its colour (the file's metadata says they are channels). */
   preferChannels?: boolean;
 }
 
-/** What the file's metadata (GDAL's, OME's) says of a sample (a band, a channel). */
+/** What the file's metadata (GDAL's, OME's, ImageJ's) says of a sample (a band, a channel). */
 export interface BandInfo {
   /** Its name (GDAL's band description, OME's channel name). */
   name?: string;
-  /** Its colour, as a channel (OME's). */
+  /** Its colour, as a channel (OME's; the end of ImageJ's LUT). */
   color?: [number, number, number];
+  /** The range of its values shown from black to its colour, as a channel (ImageJ's display range). */
+  range?: [number, number];
   /** What its values measure is value × scale + offset, in `unit`. */
   scale?: number;
   offset?: number;
@@ -241,18 +245,25 @@ export interface FileInfo {
   fileSize: number;
   ifdCount: number;
   pages: PageInfo[];
-  /** What OME-XML says of the file's images, in an OME-TIFF. */
-  ome?: OmeInfo;
+  /** The hyperstacks of an OME-TIFF or of ImageJ's TIFF, as their metadata says. */
+  stack?: StackInfo;
 }
 
-/** The images (series) of an OME-TIFF, each shown as pages: one per Z section and time point, with its channels. */
-export interface OmeInfo {
-  series: OmeSeriesInfo[];
-  /** Why some images are not shown as series, if so: their planes are in other files, or do not match. */
+/**
+ * The hyperstacks (series) of a file, as OME-XML or ImageJ's description says,
+ * each shown as pages: one per Z section and time point, with its channels.
+ */
+export interface StackInfo {
+  format: 'OME-TIFF' | 'ImageJ';
+  series: SeriesInfo[];
+  /** Why some images are not shown as series, if so (their planes are in other files, or do not match), or how they are read. */
   note?: string;
+  /** What else the metadata says of the file, for the info panel (ImageJ's display mode and properties). */
+  items?: [string, string][];
 }
 
-export interface OmeSeriesInfo {
+export interface SeriesInfo {
+  /** Its name ('' where the file gives none). */
   name: string;
   /** The page of Z section z and time point t is firstPage + t × sizeZ + z. */
   firstPage: number;
@@ -262,10 +273,14 @@ export interface OmeSeriesInfo {
   sizeC: number;
   sizeZ: number;
   sizeT: number;
+  /** The order of its planes in the file, fastest first (e.g. XYCZT). */
   dimensionOrder: string;
-  pixelType: string;
+  /** The type of its values, as the metadata names it (OME's PixelType). */
+  pixelType?: string;
   /** Distance between Z sections, in metres, where given. */
   zStep?: number;
+  /** Time between time points, in seconds, where given. */
+  timeStep?: number;
   /** The channels' names ('' where not given). */
   channels: string[];
   acquired?: string;

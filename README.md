@@ -15,6 +15,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 - **Pyramids / overviews**, as reduced-resolution images (e.g. Cloud Optimized GeoTIFF), in SubIFDs (e.g. OME-TIFF), or as the levels of an Aperio slide (SVS): the smallest level that is sharp enough is used automatically. A slide's thumbnail, label and macro images are pages of their own.
 - **Multi-page** files: switch pages from the toolbar or with <kbd>PageUp</kbd> / <kbd>PageDown</kbd>.
 - **OME-TIFF**: the OME-XML says what the planes are. Each image (series) is shown with its channels together, in the colours and with the names the file gives; its Z sections and time points are chosen with sliders, or <kbd>PageUp</kbd> / <kbd>PageDown</kbd> (Z) and <kbd>Shift</kbd>+<kbd>PageUp</kbd> / <kbd>PageDown</kbd> (T), and keep one contrast. A scale bar and the position in µm come from the size of a pixel, and the info panel summarises the series. (The planes of a multi-file OME-TIFF that are in other files are not read.)
+- **ImageJ hyperstacks** (ImageJ, Fiji, tifffile): channels, slices and frames are shown the same way. A composite's channels are in the colours of their LUTs and in their display ranges; the size of a pixel, the distance between slices and the time between frames come in ImageJ's units, and calibrated values (e.g. signed 16-bit images, which ImageJ stores unsigned) show as what they are. Stacks of more than 4 GB, where ImageJ writes an IFD for the first image only, are read too. Slice labels, display mode, properties and the Info text are in the info panel.
 - **Compression**: none, LZW, Deflate, JPEG, JPEG 2000 (including Aperio's), JPEG XL (grey and RGB, 8 and 16 bits, as GDAL writes it, and DNG's), PackBits, Zstandard, LZMA, WebP, LERC, and CCITT fax (modified Huffman RLE, Group 3, Group 4).
 - **Pixel formats**: unsigned integers of 1 to 32 or 64 bits, signed integers of 8, 16, 24, 32 or 64 bits, 16/32/64-bit floating point; either byte order, tiled or striped, chunky or planar.
 - **Colour models**: grayscale (WhiteIsZero / BlackIsZero), RGB, palette, CMYK, YCbCr, CIE L\*a\*b\*, with alpha (associated or unassociated).
@@ -43,7 +44,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 | Fit to window | Double-click, **Fit** | <kbd>0</kbd> |
 | Actual size (100%) | **1:1** | <kbd>1</kbd> |
 | Next / previous page | Page selector | <kbd>PageDown</kbd> / <kbd>PageUp</kbd>, <kbd>]</kbd> / <kbd>[</kbd> |
-| OME-TIFF: series, Z section, time point | **Series**, **Z** and **T** sliders | <kbd>PageDown</kbd> / <kbd>PageUp</kbd> (Z), with <kbd>Shift</kbd> (T) |
+| OME-TIFF, ImageJ: series, Z section, time point | **Series**, **Z** and **T** sliders | <kbd>PageDown</kbd> / <kbd>PageUp</kbd> (Z), with <kbd>Shift</kbd> (T) |
 | Bands, colour map, contrast | **Bands**, **Colours**, **Contrast** | |
 | Channels: shown or hidden, colours, ranges | **Bands** › **Channels**, then the **Channels** panel | <kbd>H</kbd> |
 | Histogram and contrast range | **Histogram**, drag across the histogram | <kbd>H</kbd> |
@@ -72,6 +73,7 @@ This viewer is registered as the default editor for TIFF files. To open a file w
 - Not supported: old-style JPEG (compression 6), uncompressed chroma-subsampled YCbCr, JPEG 2000 with other than 1 or 3 components, and JPEG XL with floating point samples, an alpha channel or other than 1 or 3 samples per pixel.
 - Whole-slide formats whose levels are separate images without a mark (other than Aperio SVS), such as Hamamatsu NDPI, show each level as a page.
 - A sharp whole-image view of a huge image without pyramid levels needs every tile of the file, so zoomed all the way out it sharpens over a while (about 2 minutes for a 52-gigapixel, 9 GB slide); a rough overview is shown meanwhile. Zooming in only reads the area in view.
+- ImageJ: overlays and ROIs are not shown; a channel's LUT is shown as a ramp from black to the colour it ends at (a LUT such as Fire is not), and the display range of a single-channel image is not used (the **Contrast** mode is).
 - In VS Code for the Web, files are read whole (it cannot read part of a file), so files larger than the browser's memory do not open there.
 - Latitude and longitude are not shown for the rarer projections (e.g. Krovak, Cassini-Soldner, Polyconic, Equal Earth): their map coordinates are. Conversions to WGS 84 use one Helmert transformation for the area of the coordinate system, as PROJ chooses it when it has no grids: within a few metres, but not the centimetres of a grid-based conversion (NADCON, OSTN15, NTv2), and none is made for datums such as NAD27 that need a grid.
 
@@ -108,7 +110,9 @@ Set the version in `package.json` and write its section in `CHANGELOG.md`, then 
 - `src/shared/xml.ts`: a lenient XML and HTML parser for text tags, which runs in the worker as in the page; HTML made into text, XML indented.
 - `src/webview/metadata.ts`: the metadata viewer: text tags as a tree that folds (XML) or as text (HTML, plain text), searched.
 - `src/webview/ccitt.ts`: CCITT T.4 / T.6 fax decoder.
+- `src/webview/stack.ts`: hyperstacks (channels, Z sections, time points) as OME-TIFF and ImageJ describe them, which `tiff.ts` turns into pages; units of length and time.
 - `src/webview/ome.ts`: OME-XML: the images of an OME-TIFF, their channels, Z sections and time points, and which IFD holds each plane.
+- `src/webview/imagej.ts`: ImageJ's description and IJMetadata tag: the hyperstack, its calibration, and each channel's LUT and display range.
 - `src/webview/lzw.ts`, `lzma.ts`: LZW and LZMA decoders (LZMA: the .xz container, LZMA2 and the Delta filter, which libtiff applies first).
 - `src/webview/jpeg.ts`: JPEG tile decoding with the browser's native decoder, optionally at reduced size (geotiff.js' decoder as fallback).
 - `src/webview/jpeg2000.ts`: JPEG 2000 tile decoding with OpenJPEG (WebAssembly, `dist/webview/openjpeg.wasm`), optionally at reduced size.
