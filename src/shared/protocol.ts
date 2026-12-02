@@ -112,6 +112,8 @@ export interface LevelInfo {
   /** Size of a tile, or width × rows per strip. */
   tileWidth: number;
   tileHeight: number;
+  /** How much smaller than full resolution it is, where its size does not say (Philips TIFF's levels are padded to whole tiles). */
+  downsample?: number;
 }
 
 /** How the samples of a page make colours. */
@@ -204,7 +206,7 @@ export interface PageInfo {
   plane?: { series: number; z: number; t: number };
   /** The label of the plane, or of each of its channels on a line of its own (ImageJ's), where given. */
   planeLabel?: string;
-  /** The size of a pixel, in metres, where the file gives it (OME-TIFF, ImageJ). */
+  /** The size of a pixel, in metres, where the file gives it (OME-TIFF, ImageJ, Philips TIFF). */
   pixelSize?: { x: number; y: number };
   /** Whether its samples are best shown as channels, each in its colour (the file's metadata says they are channels). */
   preferChannels?: boolean;
@@ -247,6 +249,8 @@ export interface FileInfo {
   pages: PageInfo[];
   /** The hyperstacks of an OME-TIFF or of ImageJ's TIFF, as their metadata says. */
   stack?: StackInfo;
+  /** What a whole-slide image's metadata says of the slide, for the info panel (Philips TIFF). */
+  slide?: { format: string; items: [string, string][] };
 }
 
 /**

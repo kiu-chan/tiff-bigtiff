@@ -1,4 +1,4 @@
-import { addDecoder, BaseDecoder, GeoTIFF, getDecoder, type GeoTIFFImage } from 'geotiff';
+import { addDecoder, BaseDecoder, fromArrayBuffer, GeoTIFF, getDecoder, type GeoTIFFImage } from 'geotiff';
 // Not exported from the package entry point.
 import { getDecoderParameters } from '../../node_modules/geotiff/dist-module/compression/index.js';
 import { colormapLut, type ColormapName } from '../shared/colormaps';
@@ -30,6 +30,7 @@ import { describeUnsupportedJpegXl, JPEGXL_COMPRESSIONS, JpegXlDecoder } from '.
 import { LzmaDecoder } from './lzma';
 import { imageJStack, readImageJDescription, readImageJMetadata } from './imagej';
 import { isOmeXml, readOme } from './ome';
+import { isPhilips, readPhilips, tiffOfJpeg } from './philips';
 import { LzwDecoder } from './lzw';
 import type { StackImage } from './stack';
 import type { MessageSource } from './messageSource';
@@ -391,6 +392,11 @@ export interface Page {
   planes?: { page: Page; sample: number }[];
   /** The image whose text tags the page shows (OME-XML is in the first IFD only); its first otherwise. */
   textImage?: GeoTIFFImage;
+  /**
+   * How much smaller than full resolution each of `images` is, where their sizes
+   * do not say (Philips TIFF pads each level to whole tiles); otherwise their sizes do.
+   */
+  downsamples?: number[];
 }
 
 export interface OpenedTiff {
@@ -469,20 +475,24 @@ export async function openTiff(source: MessageSource, fileName?: string): Promis
   /** Masks that belong to no page: shown as pages if the file holds nothing else. */
   const strayMasks: { image: GeoTIFFImage; ifd: number; reduced: boolean }[] = [];
   let aperio = false;
+  let philips = false;
   for (let ifd = 0; ifd < ifdCount; ifd++) {
     const image = await tiff.getImage(ifd);
     const subfileType = Number((await tagValue(image, Tag.NewSubfileType)) ?? 0);
     const description = await tagValue(image, Tag.ImageDescription);
     if (ifd === 0) {
       aperio = typeof description === 'string' && description.startsWith('Aperio');
-    } else if (aperio && pages.length) {
-      // An Aperio slide (SVS): its pyramid levels are the other tiled images, not
-      // marked as reduced; the thumbnail, label and macro images are stripped.
-      if (image.isTiled && isReducedVersion(pages[0].images[0], image)) {
+      philips = isPhilips(await readTextTag(image, Tag.Software), typeof description === 'string' ? description : undefined);
+    } else if ((aperio || philips) && pages.length) {
+      // A whole-slide image: its pyramid levels are the other tiled images (Aperio's
+      // SVS: not marked as reduced; Philips': marked, but of any shape, as they are
+      // padded to whole tiles); the thumbnail, label and macro images are stripped
+      // (and Philips marks them as reduced too).
+      if (image.isTiled && isReducedVersion(pages[0].images[0], image, philips)) {
         pages[0].images.push(image);
       } else {
         const page = await describePage(image, ifd);
-        page.info.name = ifd === 1 ? 'Thumbnail' : associatedImageName(description);
+        page.info.name = philips ? philipsImageName(description) : ifd === 1 ? 'Thumbnail' : associatedImageName(description);
         pages.push(page);
       }
       continue;
@@ -519,18 +529,10 @@ export async function openTiff(source: MessageSource, fileName?: string): Promis
         page.info.hasAlpha = true;
         page.info.masked = true;
       }
-      page.info.levels = page.images.map(
-        (image): LevelInfo => ({
-          ifd: -1,
-          width: image.getWidth(),
-          height: image.getHeight(),
-          tileWidth: image.getTileWidth(),
-          tileHeight: image.getTileHeight(),
-        }),
-      );
-      page.info.levels[0].ifd = page.info.ifd;
+      setLevels(page);
     }),
   );
+  const slide = philips ? await philipsSlide(pages) : undefined;
 
   const stack = await readStack(pages, fileName, source.fileSize);
   const stacked = stack && stackPages(pages, stack);
@@ -546,8 +548,71 @@ export async function openTiff(source: MessageSource, fileName?: string): Promis
       ifdCount,
       pages: shown.map((p) => p.info),
       ...(stacked && { stack: stacked.info }),
+      ...(slide && { slide }),
     },
   };
+}
+
+/** What the info panel says of the levels of a page. */
+function setLevels(page: Page): void {
+  page.info.levels = page.images.map(
+    (image, i): LevelInfo => ({
+      ifd: -1,
+      width: image.getWidth(),
+      height: image.getHeight(),
+      tileWidth: image.getTileWidth(),
+      tileHeight: image.getTileHeight(),
+      ...(page.downsamples && { downsample: page.downsamples[i] }),
+    }),
+  );
+  page.info.levels[0].ifd = page.info.ifd;
+}
+
+/** The samples of a pixel of a block never written, where they are not zero (white, as decoded: see decodeTile). */
+const blankPixels = new WeakMap<GeoTIFFImage, number[]>();
+
+/**
+ * Reads a Philips slide's XML (see philips.ts): the scale of each pyramid level
+ * of its first page, from their pixel spacings, and so the size of the area all
+ * levels cover (without the padding of level 0's tiles where another level has
+ * less); the size of a pixel; tiles not written are white; the label and macro
+ * images the XML holds become pages, unless IFDs hold them. What the info panel
+ * shows of the slide.
+ */
+async function philipsSlide(pages: Page[]): Promise<FileInfo['slide']> {
+  const [page] = pages;
+  const xml = await readTextTag(page.images[0], Tag.ImageDescription);
+  const metadata = xml === undefined ? undefined : readPhilips(xml);
+  if (!metadata) return undefined;
+  const { images } = page;
+  if (metadata.downsamples.length >= images.length) {
+    const downsamples = metadata.downsamples.slice(0, images.length);
+    const cover = (size: (image: GeoTIFFImage) => number) =>
+      Math.min(size(images[0]), Math.round(Math.min(...images.map((image, i) => size(image) * downsamples[i]))));
+    page.downsamples = downsamples;
+    page.info.width = cover((image) => image.getWidth());
+    page.info.height = cover((image) => image.getHeight());
+    setLevels(page);
+  }
+  if (metadata.pixelSize) page.info.pixelSize = metadata.pixelSize;
+  // White, in the samples tiles decode to (YCbCr unless the browser's JPEG decoder converts them).
+  const white = page.kind === 'rgb' ? [255, 255, 255] : page.kind === 'ycbcr' ? [255, 128, 128] : undefined;
+  if (white && page.format === 1 && page.bits === 8 && page.info.samplesPerPixel === 3) {
+    for (const image of images) blankPixels.set(image, white);
+  }
+  for (const { name, jpeg } of metadata.images) {
+    const buffer = pages.some((p) => p.info.name === name) ? undefined : tiffOfJpeg(jpeg);
+    if (!buffer) continue;
+    try {
+      const associated = await describePage(await (await fromArrayBuffer(buffer)).getImage(0), -1);
+      associated.info.name = name;
+      setLevels(associated);
+      pages.push(associated);
+    } catch {
+      // Not a JPEG that makes an image: left out.
+    }
+  }
+  return { format: 'Philips TIFF', items: metadata.items };
 }
 
 /** The value of a rational tag, if it has one. */
@@ -923,6 +988,11 @@ function isReducedVersion(full: GeoTIFFImage, image: GeoTIFFImage, anyShape = fa
     Math.abs(image.getWidth() / full.getWidth() - image.getHeight() / full.getHeight()) <
     0.02 + 2 / Math.min(image.getWidth(), image.getHeight());
   return sameSamples && smaller && (anyShape || sameShape);
+}
+
+/** "Label" or "Macro": what a Philips slide's stripped image is, as its description starts ("Macro -offset=…"). */
+function philipsImageName(description: unknown): string | undefined {
+  return typeof description === 'string' ? /^(Label|Macro)\b/i.exec(description)?.[1].replace(/^./, (c) => c.toUpperCase()) : undefined;
 }
 
 /** "Label" or "Macro": an Aperio image's description says what it is on its second line ("label 415x422"). */
@@ -1437,25 +1507,33 @@ export async function isMasked(page: Page, x: number, y: number): Promise<boolea
  * resolution and maps the full-resolution window into it.
  */
 export function chooseLevel(page: Page, window: PixelWindow, outWidth: number): { image: GeoTIFFImage; window: PixelWindow } {
-  const full = page.images[0];
   const scale = outWidth / (window[2] - window[0]);
-  let image = full;
-  for (const candidate of page.images) {
+  let level = 0;
+  page.images.forEach((candidate, i) => {
     // A masked page's levels without a mask of their own are not used (GDAL masks every level).
-    if (candidate.getWidth() / full.getWidth() >= scale * 0.98 && (!page.mask || maskOf(page, candidate))) {
-      image = candidate;
+    if (levelScale(page, i)[0] >= scale * 0.98 && (!page.mask || maskOf(page, candidate))) {
+      level = i;
     }
-  }
-  if (image === full) {
+  });
+  const image = page.images[level];
+  if (level === 0) {
     return { image, window };
   }
-  const fx = image.getWidth() / full.getWidth();
-  const fy = image.getHeight() / full.getHeight();
+  const [fx, fy] = levelScale(page, level);
   const x0 = Math.min(image.getWidth() - 1, Math.floor(window[0] * fx));
   const y0 = Math.min(image.getHeight() - 1, Math.floor(window[1] * fy));
   const x1 = Math.max(x0 + 1, Math.min(image.getWidth(), Math.ceil(window[2] * fx)));
   const y1 = Math.max(y0 + 1, Math.min(image.getHeight(), Math.ceil(window[3] * fy)));
   return { image, window: [x0, y0, x1, y1] };
+}
+
+/** How a pyramid level of a page scales full-resolution pixels, across and down. */
+function levelScale(page: Page, level: number): [number, number] {
+  const downsample = page.downsamples?.[level];
+  if (downsample) return [1 / downsample, 1 / downsample];
+  const image = page.images[level];
+  const full = page.images[0];
+  return [image.getWidth() / full.getWidth(), image.getHeight() / full.getHeight()];
 }
 
 // ---------------------------------------------------------------------------
@@ -2431,8 +2509,20 @@ async function decodeTile(
     return block.data[0];
   };
   let data: ArrayBufferLike;
+  const blank = blankPixels.get(image);
+  const range = reduction !== 1 || blank ? await tileRange(image, tx, ty, sample) : undefined;
+  if (range?.length === 0) {
+    // A block never written (a sparse file): zero, as geotiff.js and GDAL read it, or white (Philips).
+    const pixels = Math.ceil(image.getTileWidth() / reduction) * Math.ceil(image.getBlockHeight(ty) / reduction);
+    const bytes = image.planarConfiguration === 2 ? Math.ceil(image.getBitsPerSample(sample) / 8) : image.getBytesPerPixel();
+    const block = new Uint8Array(pixels * bytes);
+    if (blank && image.planarConfiguration === 1 && bytes === blank.length) {
+      for (let i = 0; i < block.length; i += bytes) block.set(blank, i);
+    }
+    return { data: [block.buffer] };
+  }
   if (reduction !== 1) {
-    data = await decode(await readTileBytes(image, tx, ty, sample));
+    data = await decode((await fetchRanges(image, [range!]))[0]);
   } else if (isWide(image)) {
     data = await decodeWide(image, ty, await readTileBytes(image, tx, ty, sample), decode);
   } else {

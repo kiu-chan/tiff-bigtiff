@@ -38,6 +38,7 @@ await esbuild.build({
       `export { isOmeXml, omeColor, readOme } from './src/webview/ome.ts';`,
       `export { imageJStack, lutColor, readImageJDescription, readImageJMetadata } from './src/webview/imagej.ts';`,
       `export { metresPer, planeOrder, secondsPer } from './src/webview/stack.ts';`,
+      `export { isPhilips, jpegSize, readPhilips, tiffOfJpeg } from './src/webview/philips.ts';`,
       `export { DecodePool } from './src/webview/pool.ts';`,
     ].join('\n'),
     resolveDir: root,
@@ -1252,6 +1253,88 @@ await test('IJMetadata: either byte order, and parts that do not fit are left ou
     assert.deepEqual(lib.readImageJMetadata(data.subarray(0, data.length - 2), counts, littleEndian), { info: 'Ünïcode', ranges: [-1.5, 2.5] });
     assert.deepEqual(lib.readImageJMetadata(data.subarray(0, 8), counts, littleEndian), {});
   }
+});
+
+console.log('Philips TIFF');
+await test('philips.tiff: levels scaled by their pixel spacings, tiles not written white, the label and macro as pages', () =>
+  withFixture('philips.tiff', async (tiff) => {
+    assert.deepEqual(
+      tiff.pages.map((p) => [p.info.name, p.info.width, p.info.height, p.images.length]),
+      [
+        [undefined, 1024, 768, 3],
+        ['Macro', 200, 100, 1],
+        ['Label', 120, 80, 1],
+      ],
+    );
+    const [page, macro, label] = tiff.pages;
+    assert.deepEqual(page.downsamples, [1, 2, 4]);
+    assert.deepEqual(page.info.levels.map((l) => [l.width, l.height, l.downsample]), [[1024, 768, 1], [512, 512, 2], [256, 256, 4]]);
+    assert.deepEqual(page.info.pixelSize, { x: 0.25e-6, y: 0.25e-6 });
+    assert.deepEqual(tiff.info.slide, {
+      format: 'Philips TIFF',
+      items: [['Barcode', 'TEST-1'], ['Acquired', '2026-01-02 03:04:05'], ['Scanner', 'PHILIPS'], ['Software versions', '1.0, 2.0']],
+    });
+    const near = (actual, expected, what) => assert.ok(actual.every((v, i) => Math.abs(v - expected[i]) <= 12), `${what}: ${actual} ≠ ${expected}`);
+    const [red, green, blue, yellow] = [[200, 30, 30], [30, 200, 30], [30, 30, 200], [220, 220, 30]];
+    const points = [[[250, 175], red], [[700, 175], green], [[250, 525], blue], [[750, 525], yellow]];
+    // The colour shown at a pixel of a page, read at full size.
+    const colour = async (p, x, y) => Array.from((await render(p, [x, y, x + 1, y + 1], 1, 1)).rgba.slice(0, 3));
+    for (const [[x, y], expected] of points) near(await colour(page, x, y), expected, `full size at ${x}, ${y}`);
+    // Each level where its pixel spacing puts it (their sizes would put level 2's quadrants a third lower).
+    for (const [level, out] of [[1, 512], [2, 256]]) {
+      const { image, window } = lib.chooseLevel(page, [0, 0, 1024, 768], out);
+      assert.equal(image, page.images[level]);
+      assert.deepEqual(window, [0, 0, 1024 / 2 ** level, 768 / 2 ** level]);
+      const shown = await render(page, [0, 0, 1024, 768], out, (out * 768) / 1024);
+      for (const [[x, y], expected] of points) {
+        const i = 4 * (Math.floor((y * out) / 1024) * out + Math.floor((x * out) / 1024));
+        near(Array.from(shown.rgba.slice(i, i + 3)), expected, `level ${level} at ${x}, ${y}`);
+      }
+    }
+    // Tile (3, 0) of level 0 is not written: white. Level 1 has it.
+    assert.deepEqual(await colour(page, 900, 100), [255, 255, 255]);
+    const { window } = lib.chooseLevel(page, [768, 0, 1024, 256], 128);
+    assert.deepEqual(window, [384, 0, 512, 128]);
+    const shown = await render(page, [768, 0, 1024, 256], 128, 128);
+    near(Array.from(shown.rgba.slice(4 * (50 * 128 + 50), 4 * (50 * 128 + 50) + 3)), green, 'level 1 where level 0 has no tile');
+    // The macro image, an IFD marked as reduced, is not a level; the label is a JPEG of the XML.
+    near(await colour(macro, 100, 50), [120, 40, 160], 'macro');
+    near(await colour(label, 60, 40), [40, 160, 220], 'label');
+    assert.equal(label.info.compression, 'JPEG');
+  }),
+);
+
+await test('Philips XML: detection, levels, images, and JPEG as TIFF', () => {
+  const xml = (inner) => `<DataObject ObjectType="DPUfsImport">${inner}</DataObject>`;
+  assert.equal(lib.isPhilips('Philips DP v1.0', xml('')), true);
+  assert.equal(lib.isPhilips('Philips DP v1.0', '<?xml version="1.0"?>\n<DataObject ObjectType="DPUfsImport"/>'), true);
+  assert.equal(lib.isPhilips('tifffile.py', xml('')), false);
+  assert.equal(lib.isPhilips('Philips DP v1.0', '<DataObject ObjectType="Other"/>'), false);
+  const scanned = (inner) =>
+    xml(`<Attribute Name="PIM_DP_SCANNED_IMAGES"><Array><DataObject ObjectType="DPScannedImage">${inner}</DataObject></Array></Attribute>`);
+  const representation = (number, spacing) =>
+    `<DataObject ObjectType="PixelDataRepresentation"><Attribute Name="DICOM_PIXEL_SPACING">"${spacing}" "${spacing}"</Attribute><Attribute Name="PIIM_PIXEL_DATA_REPRESENTATION_NUMBER">${number}</Attribute></DataObject>`;
+  const wsi = (representations) =>
+    scanned(
+      `<Attribute Name="PIM_DP_IMAGE_TYPE">WSI</Attribute><Attribute Name="DICOM_PIXEL_SPACING">"0.0005" "0.00025"</Attribute>` +
+        `<Attribute Name="PIIM_PIXEL_DATA_REPRESENTATION_SEQUENCE"><Array>${representations}</Array></Attribute>`,
+    );
+  // Rows apart, then columns: x is the second.
+  assert.deepEqual(lib.readPhilips(wsi('')).pixelSize, { x: 0.25e-6, y: 0.5e-6 });
+  // Levels by their number, in any order; none if they do not make a pyramid.
+  assert.deepEqual(lib.readPhilips(wsi(representation(1, 0.001) + representation(0, 0.00025))).downsamples, [1, 4]);
+  assert.deepEqual(lib.readPhilips(wsi(representation(0, 0.00025) + representation(2, 0.001))).downsamples, []);
+  assert.deepEqual(lib.readPhilips(wsi(representation(0, 0.001) + representation(1, 0.00025))).downsamples, []);
+  assert.equal(lib.readPhilips('<Other/>'), undefined);
+  // JPEGs: their size, and as TIFF.
+  const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 17, 8, 0, 80, 0, 120, 3]);
+  assert.deepEqual(lib.jpegSize(jpeg), { width: 120, height: 80, components: 3 });
+  assert.equal(lib.jpegSize(Uint8Array.from([1, 2, 3])), undefined);
+  const tiffFile = new DataView(lib.tiffOfJpeg(jpeg));
+  assert.deepEqual([tiffFile.getUint16(0), tiffFile.getUint16(2, true), tiffFile.getUint16(8, true)], [0x4949, 42, 10]);
+  assert.equal(lib.tiffOfJpeg(Uint8Array.from([0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 0, 80, 0, 120, 4])), undefined, 'CMYK');
+  const images = lib.readPhilips(scanned(`<Attribute Name="PIM_DP_IMAGE_TYPE">MACROIMAGE</Attribute><Attribute Name="PIM_DP_IMAGE_DATA">/9j/\r\n4AAQ</Attribute>`)).images;
+  assert.deepEqual(images.map((i) => [i.name, Array.from(i.jpeg.slice(0, 4))]), [['Macro', [0xff, 0xd8, 0xff, 0xe0]]]);
 });
 
 console.log('Display');

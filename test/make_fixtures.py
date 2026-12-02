@@ -3,6 +3,8 @@
 Requires: numpy, tifffile, imagecodecs, Pillow (with libtiff); see requirements.txt.
 Usage: python3 test/make_fixtures.py
 """
+import base64
+import io
 import lzma
 import os
 import struct
@@ -663,5 +665,69 @@ for c in range(3):
 tifffile.imwrite(path('imagej_samples.tif'), samples, photometric='minisblack', planarconfig='separate', metadata=None,
                  description='ImageJ=1.54f\nchannels=3\nmode=composite\n',
                  extratags=tifffile.tifffile.imagej_metadata_tag({'LUTs': list(rgb_lut), 'Ranges': (0.0, 50.0, 100.0, 150.0, 200.0, 250.0)}, '<'))
+
+# ---------------------------------------------------------------------------
+# Philips TIFF: a BigTIFF slide whose levels are padded to whole tiles (1024 x 768,
+# then 512 x 512 and 256 x 256 for an image of 1000 x 700, downsampled 2 and 4
+# times: their sizes do not say their scale, their pixel spacings in the XML do),
+# the top right tile of level 0 not written, a macro image as a stripped IFD that
+# says it is reduced, and a label as a base64 JPEG in the XML only. Quadrants of
+# the image: red, green, blue and yellow; padding white.
+def philips_level(f, size):
+    h, w = 700 // f, 1000 // f
+    level = np.full((size[1], size[0], 3), 255, np.uint8)
+    yy, xx = np.mgrid[0:h, 0:w]
+    quadrant = (xx >= w // 2).astype(int) + 2 * (yy >= h // 2)
+    colours = np.array([[200, 30, 30], [30, 200, 30], [30, 30, 200], [220, 220, 30]], np.uint8)
+    level[:h, :w] = colours[quadrant]
+    return level
+
+
+def jpeg_bytes(colour, size):
+    out = io.BytesIO()
+    Image.new('RGB', size, colour).save(out, 'JPEG', quality=95)
+    return out.getvalue()
+
+
+# Base64 in lines of 76 characters, as Philips writes it (CR LF as character references).
+label = base64.b64encode(jpeg_bytes((40, 160, 220), (120, 80))).decode()
+label = '&#x0D;&#x0A;'.join(label[i:i + 76] for i in range(0, len(label), 76))
+representations = ''.join(
+    '<DataObject ObjectType="PixelDataRepresentation">'
+    f'<Attribute Name="DICOM_PIXEL_SPACING" Group="0x0028" Element="0x0030" PMSVR="IDoubleArray">&quot;{0.00025 * f:g}&quot; &quot;{0.00025 * f:g}&quot;</Attribute>'
+    f'<Attribute Name="PIIM_PIXEL_DATA_REPRESENTATION_COLUMNS" Group="0x2001" Element="0x115E" PMSVR="IUInt32">{w}</Attribute>'
+    f'<Attribute Name="PIIM_PIXEL_DATA_REPRESENTATION_NUMBER" Group="0x1001" Element="0x8B02" PMSVR="IUInt16">{k}</Attribute>'
+    f'<Attribute Name="PIIM_PIXEL_DATA_REPRESENTATION_ROWS" Group="0x2001" Element="0x115D" PMSVR="IUInt32">{h}</Attribute>'
+    '</DataObject>' for k, (f, w, h) in enumerate([(1, 1024, 768), (2, 512, 512), (4, 256, 256)]))
+philips_xml = (
+    '<?xml version="1.0" encoding="UTF-8" ?>\n<DataObject ObjectType="DPUfsImport">'
+    '<Attribute Name="DICOM_ACQUISITION_DATETIME" Group="0x0008" Element="0x002A" PMSVR="IString">20260102030405.000000</Attribute>'
+    '<Attribute Name="DICOM_MANUFACTURER" Group="0x0008" Element="0x0070" PMSVR="IString">PHILIPS</Attribute>'
+    '<Attribute Name="PIM_DP_SCANNED_IMAGES" Group="0x301D" Element="0x1003" PMSVR="IDataObjectArray"><Array>'
+    '<DataObject ObjectType="DPScannedImage">'
+    '<Attribute Name="PIM_DP_IMAGE_TYPE" Group="0x301D" Element="0x1004" PMSVR="IString">WSI</Attribute>'
+    '<Attribute Name="DICOM_PIXEL_SPACING" Group="0x0028" Element="0x0030" PMSVR="IDoubleArray">&quot;0.00025&quot; &quot;0.00025&quot;</Attribute>'
+    '<Attribute Name="PIIM_PIXEL_DATA_REPRESENTATION_SEQUENCE" Group="0x1001" Element="0x8B01" PMSVR="IDataObjectArray">'
+    f'<Array>{representations}</Array></Attribute></DataObject>'
+    '<DataObject ObjectType="DPScannedImage">'
+    f'<Attribute Name="PIM_DP_IMAGE_DATA" Group="0x301D" Element="0x1005" PMSVR="IString">{label}</Attribute>'
+    '<Attribute Name="PIM_DP_IMAGE_TYPE" Group="0x301D" Element="0x1004" PMSVR="IString">LABELIMAGE</Attribute>'
+    '</DataObject></Array></Attribute>'
+    '<Attribute Name="PIM_DP_UFS_BARCODE" Group="0x301D" Element="0x1002" PMSVR="IString">VEVTVC0x</Attribute>'
+    '<Attribute Name="DICOM_SOFTWARE_VERSIONS" Group="0x0018" Element="0x1020" PMSVR="IStringArray">&quot;1.0&quot; &quot;2.0&quot;</Attribute>'
+    '</DataObject>')
+with tifffile.TiffWriter(path('philips.tiff'), bigtiff=True) as tw:
+    for k, (f, size) in enumerate([(1, (1024, 768)), (2, (512, 512)), (4, (256, 256))]):
+        tw.write(philips_level(f, size), photometric='rgb', compression=('jpeg', 95), tile=(256, 256), software='Philips DP v1.0',
+                 subfiletype=0 if k == 0 else 1, description=philips_xml if k == 0 else f'level={k} mag={40 / f:g} quality=95', metadata=None)
+    tw.write(np.full((100, 200, 3), (120, 40, 160), np.uint8), photometric='rgb', compression=('jpeg', 95), rowsperstrip=100,
+             subfiletype=1, description='Macro', software='', metadata=None)
+with tifffile.TiffFile(path('philips.tiff')) as t:
+    offsets, counts = t.pages[0].tags['TileOffsets'], t.pages[0].tags['TileByteCounts']
+with open(path('philips.tiff'), 'r+b') as f:
+    for tag in (offsets, counts):
+        size = {3: 2, 4: 4, 16: 8}[int(tag.dtype)]  # SHORT, LONG, LONG8
+        f.seek(tag.valueoffset + 3 * size)  # tile (3, 0)
+        f.write(bytes(size))
 
 print('fixtures written to', OUT)

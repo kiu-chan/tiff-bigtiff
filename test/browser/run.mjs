@@ -751,6 +751,54 @@ await test('ImageJ: a hyperstack in its LUTs and display ranges, frames in secon
   assertNoLogs();
 });
 
+await test('Philips TIFF: levels padded to whole tiles, tiles not written, label and macro pages, the slide in the info panel', async () => {
+  await open('philips.tiff');
+  await stable();
+  assert.deepEqual(await browser.evaluate(`Array.from(document.getElementById('page').options, (o) => o.textContent)`), [
+    '1 / 3  (1024 × 768)',
+    '2 / 3 Macro  (200 × 100)',
+    '3 / 3 Label  (120 × 80)',
+  ]);
+  assert.equal(await isHidden('scaleBar'), false);
+  // What is drawn at a pixel of the page (in view, fitted), and the pixel the readout names there.
+  const drawnAt = (px, py) =>
+    browser.evaluate(`(() => {
+      const stage = document.getElementById('stage');
+      const r = stage.getBoundingClientRect();
+      const scale = parseFloat(document.getElementById('zoomLabel').textContent) / 100;
+      const cx = r.width / 2 + (${px} - 512) * scale;
+      const cy = r.height / 2 + (${py} - 384) * scale;
+      stage.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + cx, clientY: r.top + cy, bubbles: true, pointerId: 1 }));
+      const d = document.getElementById('canvas').getContext('2d').getImageData(Math.floor(cx * devicePixelRatio), Math.floor(cy * devicePixelRatio), 1, 1).data;
+      return { pos: document.getElementById('statusPos').textContent.match(/\\d+/g).map(Number), rgba: Array.from(d) };
+    })()`);
+  for (const [[px, py], colour] of [[[250, 175], [200, 30, 30]], [[700, 175], [30, 200, 30]], [[250, 525], [30, 30, 200]], [[750, 525], [220, 220, 30]]]) {
+    const { pos, rgba } = await drawnAt(px, py);
+    assert.ok(Math.abs(pos[0] - px) < 10 && Math.abs(pos[1] - py) < 10, `pointer at ${pos}, not ${px}, ${py}`);
+    assertClose(rgba.slice(0, 3), colour, 16, `at ${px}, ${py}`);
+  }
+  // The tile not written: white.
+  assert.deepEqual((await drawnAt(900, 100)).rgba, [255, 255, 255, 255]);
+  await browser.evaluate(`document.getElementById('infoToggle').click()`);
+  const info = () =>
+    browser.evaluate(`({
+      sections: Array.from(document.querySelectorAll('#info h3'), (h) => h.textContent),
+      rows: Object.fromEntries(Array.from(document.querySelectorAll('#info dt'), (dt) => [dt.textContent, dt.nextElementSibling.textContent])),
+    })`);
+  const { sections, rows } = await info();
+  assert.ok(sections.includes('Philips TIFF'), sections.join(', '));
+  assert.equal(rows['Pixel size'], '0.25 µm × 0.25 µm');
+  assert.deepEqual([rows.Barcode, rows.Acquired, rows.Scanner], ['TEST-1', '2026-01-02 03:04:05', 'PHILIPS']);
+  assert.equal(rows['Pyramid levels'], '1024×768, 512×512, 256×256');
+  // The label, from the XML.
+  await choose('page', 2);
+  await stable();
+  assert.equal(await text('statusSize'), '120 × 80');
+  assertClose((await centre()).slice(0, 3), [40, 160, 220], 8, 'the label');
+  assert.ok(!(await info()).sections.includes('Philips TIFF'), 'the slide is described with its first page');
+  assertNoLogs();
+});
+
 await test('the default colour map and contrast come from the settings', async () => {
   const settings = `&settings=${encodeURIComponent(JSON.stringify({ defaultColormap: 'magma', defaultContrast: 'full' }))}`;
   await open('multiband_u16.tif', settings);

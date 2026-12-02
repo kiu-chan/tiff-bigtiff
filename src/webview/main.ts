@@ -747,12 +747,13 @@ function tilesInView(page: PageInfo, z: number, visible: PixelWindow): TileSpec[
 function estimate(page: PageInfo, spec: TileSpec): { tiles: number; bytes: number } {
   const [x0, y0, x1, y1] = spec.window;
   const scale = spec.outWidth / (x1 - x0);
+  // How a level scales full-resolution pixels: by its downsample where its size does not say.
+  const factors = (l: PageInfo['levels'][number]) => (l.downsample ? [1 / l.downsample, 1 / l.downsample] : [l.width / page.width, l.height / page.height]);
   let level = page.levels[0];
   for (const candidate of page.levels) {
-    if (candidate.width / page.width >= scale * 0.98) level = candidate;
+    if (factors(candidate)[0] >= scale * 0.98) level = candidate;
   }
-  const fx = level.width / page.width;
-  const fy = level.height / page.height;
+  const [fx, fy] = level === page.levels[0] ? [1, 1] : factors(level);
   const across = Math.ceil((x1 * fx) / level.tileWidth) - Math.floor((x0 * fx) / level.tileWidth);
   const down = Math.ceil((y1 * fy) / level.tileHeight) - Math.floor((y0 * fy) / level.tileHeight);
   const sparse = !page.averaged || (x1 - x0) * fx * (y1 - y0) * fy > AVERAGE_LIMIT;
@@ -2195,12 +2196,14 @@ function renderInfo(): void {
   if (page.planeLabel) stackRows.push(['Label', page.planeLabel]);
   if (series) stackRows.push(...(info.stack!.items ?? []));
   if (info.stack?.note) stackRows.push(['Note', info.stack.note]);
+  // A whole slide (Philips TIFF): what its metadata says of it, shown with its first page.
+  if (info.slide && pageIndex === 0) stackRows.push(...info.slide.items);
   // How values scale: GDAL's metadata (or its tag), or another's (ImageJ's calibration).
   const gdal = page.gdalItems.length > 0 || page.texts.some((text) => text.tag === 42112);
   infoPanel.replaceChildren(
     ...section('File', fileRows),
     ...section(info.pages.length > 1 ? `Page ${pageIndex + 1}` : 'Image', pageRows),
-    ...(stackRows.length ? section(info.stack?.format ?? 'Physical size', stackRows) : []),
+    ...(stackRows.length ? section(info.stack?.format ?? info.slide?.format ?? 'Physical size', stackRows) : []),
     ...(geoRows.length ? section('Georeferencing', geoRows) : []),
     ...(gdalRows.length ? section(gdal ? 'GDAL metadata' : 'Values', gdalRows) : []),
     ...(page.texts.length || page.tags.length ? section('Tags', [...page.texts.map(textRow), ...page.tags]) : []),
