@@ -200,12 +200,20 @@ export interface PageInfo {
   tags: [string, string][];
   /** Decoding problem detected up front (e.g. unsupported compression). */
   unsupported?: string;
+  /** Where it is in an OME-TIFF image: the series (of FileInfo.ome), its Z section and its time point. */
+  ome?: { series: number; z: number; t: number };
+  /** The size of a pixel, in metres, where the file gives it (OME-TIFF). */
+  pixelSize?: { x: number; y: number };
+  /** Whether its samples are best shown as channels, each in its colour (the file's metadata says they are channels). */
+  preferChannels?: boolean;
 }
 
-/** What GDAL's metadata says of a sample (a band). */
+/** What the file's metadata (GDAL's, OME's) says of a sample (a band, a channel). */
 export interface BandInfo {
-  /** Its name (GDAL's band description). */
+  /** Its name (GDAL's band description, OME's channel name). */
   name?: string;
+  /** Its colour, as a channel (OME's). */
+  color?: [number, number, number];
   /** What its values measure is value × scale + offset, in `unit`. */
   scale?: number;
   offset?: number;
@@ -233,6 +241,34 @@ export interface FileInfo {
   fileSize: number;
   ifdCount: number;
   pages: PageInfo[];
+  /** What OME-XML says of the file's images, in an OME-TIFF. */
+  ome?: OmeInfo;
+}
+
+/** The images (series) of an OME-TIFF, each shown as pages: one per Z section and time point, with its channels. */
+export interface OmeInfo {
+  series: OmeSeriesInfo[];
+  /** Why some images are not shown as series, if so: their planes are in other files, or do not match. */
+  note?: string;
+}
+
+export interface OmeSeriesInfo {
+  name: string;
+  /** The page of Z section z and time point t is firstPage + t × sizeZ + z. */
+  firstPage: number;
+  sizeX: number;
+  sizeY: number;
+  /** Channels (an RGB one counts once). */
+  sizeC: number;
+  sizeZ: number;
+  sizeT: number;
+  dimensionOrder: string;
+  pixelType: string;
+  /** Distance between Z sections, in metres, where given. */
+  zStep?: number;
+  /** The channels' names ('' where not given). */
+  channels: string[];
+  acquired?: string;
 }
 
 /** One display tile: `window` (full-resolution pixels) rendered at outWidth × outHeight. */
@@ -275,7 +311,7 @@ export type MainToWorker =
    * `script` is the worker's own script, which its decoder threads run; `threads`
    * is how many to use (0: decode on the worker alone).
    */
-  | { type: 'open'; fileSize: number; script: Blob; threads: number }
+  | { type: 'open'; fileSize: number; script: Blob; threads: number; fileName: string }
   /** Decoding on several cores was turned on or off: the decoder threads to use from now on. */
   | { type: 'threads'; count: number }
   | { type: 'readResult'; id: number; data: ArrayBuffer[] }

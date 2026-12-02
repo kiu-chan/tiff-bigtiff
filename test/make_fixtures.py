@@ -578,4 +578,47 @@ tifffile.imwrite(path('gdal_bands.tif'), reflectance, photometric='minisblack', 
     '<Item name="DESCRIPTION" sample="7" role="description">Nothing</Item>'
     '</GDALMetadata>'))])
 
+# ---------------------------------------------------------------------------
+# OME-TIFF: a series of 2 time points, 3 channels and 4 Z sections, each plane in an
+# IFD with a reduced level in a SubIFD, the channels named and coloured, and a pixel
+# of 0.5 µm; then an RGB series. Values say where they are: 10000 t + 1000 z + 100 c,
+# plus (x + 2 y) mod 100.
+ot, oc, oz, oy, ox = np.mgrid[0:2, 0:3, 0:4, 0:40, 0:48]
+ome_values = (10000 * ot + 1000 * oz + 100 * oc + (ox + 2 * oy) % 100).astype(np.uint16)
+with tifffile.TiffWriter(path('ome_czt.ome.tif'), ome=True) as tw:
+    tw.write(ome_values, photometric='minisblack', tile=(16, 16), subifds=1, metadata={
+        'axes': 'TCZYX', 'Name': 'Cells', 'PhysicalSizeX': 0.5, 'PhysicalSizeXUnit': 'µm', 'PhysicalSizeY': 0.5,
+        'PhysicalSizeYUnit': 'µm', 'PhysicalSizeZ': 2.0, 'PhysicalSizeZUnit': 'µm',
+        'Channel': {'Name': ['DAPI', 'GFP', 'RFP'], 'Color': [65535, 16711935, -16776961]}})
+    tw.write(ome_values[..., ::2, ::2], subfiletype=1, tile=(16, 16))
+    tw.write(rgb8[::10, ::10], photometric='rgb', metadata={'Name': 'Overview'})
+
+
+def ome_xml(pixels, uuid='urn:uuid:5b6b1c2e-0000-4000-8000-000000000001'):
+    return ('<?xml version="1.0" encoding="UTF-8"?><OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06" '
+            f'UUID="{uuid}"><Image ID="Image:0" Name="Written by hand"><AcquisitionDate>2026-11-30T09:15:00</AcquisitionDate>'
+            f'{pixels}</Image></OME>')
+
+
+# Planes in IFDs out of order, each placed by its own TiffData, in the order C, T, Z; a pixel of 250 nm.
+oz2, oy2, ox2 = np.mgrid[0:3, 0:24, 0:32]
+order = [(1, 2), (0, 0), (1, 0), (0, 2), (0, 1), (1, 1)]  # (c, z) of each IFD
+here = 'urn:uuid:5b6b1c2e-0000-4000-8000-000000000001'
+tiffdata = ''.join(f'<TiffData IFD="{k}" FirstC="{c}" FirstZ="{z}" PlaneCount="1"><UUID FileName="ome_order.ome.tif">{here}</UUID></TiffData>'
+                   for k, (c, z) in enumerate(order))
+xml = ome_xml('<Pixels ID="Pixels:0" DimensionOrder="XYCTZ" Type="uint16" SizeX="32" SizeY="24" SizeC="2" SizeZ="3" SizeT="1" '
+              'PhysicalSizeX="250" PhysicalSizeXUnit="nm"><Channel ID="Channel:0:0" Name="A"/><Channel ID="Channel:0:1" Name="B"/>'
+              f'{tiffdata}</Pixels>')
+with tifffile.TiffWriter(path('ome_order.ome.tif'), ome=False) as tw:
+    for k, (c, z) in enumerate(order):
+        tw.write((1000 * z + 100 * c + ox2 + oy2).astype(np.uint16)[0], description=xml if k == 0 else None, metadata=None)
+
+# A multi-file OME-TIFF: its second channel is in another file, not read.
+xml = ome_xml('<Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="32" SizeY="24" SizeC="2" SizeZ="1" SizeT="1">'
+              '<Channel ID="Channel:0:0" Name="Here"/><Channel ID="Channel:0:1" Name="There"/>'
+              f'<TiffData IFD="0" FirstC="0" PlaneCount="1"><UUID FileName="ome_multifile.ome.tif">{here}</UUID></TiffData>'
+              '<TiffData IFD="0" FirstC="1" PlaneCount="1"><UUID FileName="other.ome.tif">urn:uuid:5b6b1c2e-0000-4000-8000-000000000002</UUID></TiffData>'
+              '</Pixels>')
+tifffile.imwrite(path('ome_multifile.ome.tif'), np.full((24, 32), 7, np.uint8), description=xml, metadata=None, ome=False)
+
 print('fixtures written to', OUT)

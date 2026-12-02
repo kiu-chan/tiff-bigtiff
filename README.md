@@ -14,6 +14,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 - **Fast decoding**: compressed tiles are decoded, and averaged for zoomed-out views, on several processor cores at once (up to four). JPEG tiles are decoded by the browser's native decoder, in parallel, and at 1/2, 1/4 or 1/8 size when that is all the zoom needs; JPEG 2000 tiles at reduced size too. Deflate is inflated by the browser's zlib, and LZW and predictors by decoders of this extension, many times faster than the JavaScript ones of geotiff.js.
 - **Pyramids / overviews**, as reduced-resolution images (e.g. Cloud Optimized GeoTIFF), in SubIFDs (e.g. OME-TIFF), or as the levels of an Aperio slide (SVS): the smallest level that is sharp enough is used automatically. A slide's thumbnail, label and macro images are pages of their own.
 - **Multi-page** files: switch pages from the toolbar or with <kbd>PageUp</kbd> / <kbd>PageDown</kbd>.
+- **OME-TIFF**: the OME-XML says what the planes are. Each image (series) is shown with its channels together, in the colours and with the names the file gives; its Z sections and time points are chosen with sliders, or <kbd>PageUp</kbd> / <kbd>PageDown</kbd> (Z) and <kbd>Shift</kbd>+<kbd>PageUp</kbd> / <kbd>PageDown</kbd> (T), and keep one contrast. A scale bar and the position in µm come from the size of a pixel, and the info panel summarises the series. (The planes of a multi-file OME-TIFF that are in other files are not read.)
 - **Compression**: none, LZW, Deflate, JPEG, JPEG 2000 (including Aperio's), JPEG XL (grey and RGB, 8 and 16 bits, as GDAL writes it, and DNG's), PackBits, Zstandard, LZMA, WebP, LERC, and CCITT fax (modified Huffman RLE, Group 3, Group 4).
 - **Pixel formats**: unsigned integers of 1 to 32 or 64 bits, signed integers of 8, 16, 24, 32 or 64 bits, 16/32/64-bit floating point; either byte order, tiled or striped, chunky or planar.
 - **Colour models**: grayscale (WhiteIsZero / BlackIsZero), RGB, palette, CMYK, YCbCr, CIE L\*a\*b\*, with alpha (associated or unassociated).
@@ -42,6 +43,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 | Fit to window | Double-click, **Fit** | <kbd>0</kbd> |
 | Actual size (100%) | **1:1** | <kbd>1</kbd> |
 | Next / previous page | Page selector | <kbd>PageDown</kbd> / <kbd>PageUp</kbd>, <kbd>]</kbd> / <kbd>[</kbd> |
+| OME-TIFF: series, Z section, time point | **Series**, **Z** and **T** sliders | <kbd>PageDown</kbd> / <kbd>PageUp</kbd> (Z), with <kbd>Shift</kbd> (T) |
 | Bands, colour map, contrast | **Bands**, **Colours**, **Contrast** | |
 | Channels: shown or hidden, colours, ranges | **Bands** › **Channels**, then the **Channels** panel | <kbd>H</kbd> |
 | Histogram and contrast range | **Histogram**, drag across the histogram | <kbd>H</kbd> |
@@ -106,6 +108,7 @@ Set the version in `package.json` and write its section in `CHANGELOG.md`, then 
 - `src/shared/xml.ts`: a lenient XML and HTML parser for text tags, which runs in the worker as in the page; HTML made into text, XML indented.
 - `src/webview/metadata.ts`: the metadata viewer: text tags as a tree that folds (XML) or as text (HTML, plain text), searched.
 - `src/webview/ccitt.ts`: CCITT T.4 / T.6 fax decoder.
+- `src/webview/ome.ts`: OME-XML: the images of an OME-TIFF, their channels, Z sections and time points, and which IFD holds each plane.
 - `src/webview/lzw.ts`, `lzma.ts`: LZW and LZMA decoders (LZMA: the .xz container, LZMA2 and the Delta filter, which libtiff applies first).
 - `src/webview/jpeg.ts`: JPEG tile decoding with the browser's native decoder, optionally at reduced size (geotiff.js' decoder as fallback).
 - `src/webview/jpeg2000.ts`: JPEG 2000 tile decoding with OpenJPEG (WebAssembly, `dist/webview/openjpeg.wasm`), optionally at reduced size.

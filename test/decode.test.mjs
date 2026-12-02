@@ -35,6 +35,7 @@ await esbuild.build({
       `export { setJpeg2000Wasm, readJpeg2000Header, Jpeg2000Decoder } from './src/webview/jpeg2000.ts';`,
       `export { setJpegXlWasm, canDecodeJpegXlNatively, JpegXlDecoder } from './src/webview/jpegxl.ts';`,
       `export { crc32, crc64, decodeXz, LzmaDecoder } from './src/webview/lzma.ts';`,
+      `export { isOmeXml, omeColor, readOme } from './src/webview/ome.ts';`,
       `export { DecodePool } from './src/webview/pool.ts';`,
     ].join('\n'),
     resolveDir: root,
@@ -970,6 +971,117 @@ await test('aperio_slide.svs: the pyramid, and the thumbnail, label and macro as
   }),
 );
 
+console.log('OME-TIFF');
+await test('ome_czt.ome.tif: each plane of a series is a page, with its channels', () =>
+  withFixture('ome_czt.ome.tif', async (tiff) => {
+    const { ome } = tiff.info;
+    assert.deepEqual(
+      ome.series.map((s) => [s.name, s.firstPage, s.sizeX, s.sizeY, s.sizeC, s.sizeZ, s.sizeT, s.dimensionOrder]),
+      [
+        ['Cells', 0, 48, 40, 3, 4, 2, 'XYZCT'],
+        ['Overview', 8, 40, 30, 1, 1, 1, 'XYCZT'],
+      ],
+    );
+    assert.deepEqual(ome.series[0].channels, ['DAPI', 'GFP', 'RFP']);
+    assert.equal(ome.series[0].zStep, 2 * 1e-6);
+    assert.equal(ome.note, undefined);
+    assert.equal(tiff.pages.length, 9);
+    for (const [t, z] of [[0, 0], [1, 2]]) {
+      const page = tiff.pages[t * 4 + z];
+      const v = (c, x, y) => 10000 * t + 1000 * z + 100 * c + ((x + 2 * y) % 100);
+      assert.deepEqual(page.info.ome, { series: 0, z, t });
+      assert.equal(page.info.name, 'Cells');
+      assert.equal(page.info.samplesPerPixel, 3);
+      assert.deepEqual(page.info.sampleLabels, ['DAPI', 'GFP', 'RFP']);
+      // Colours: 65535 (0x0000FFFF) is blue, 16711935 green, -16776961 (0xFF0000FF) red.
+      assert.deepEqual(page.info.bands, [
+        { name: 'DAPI', color: [0, 0, 255] },
+        { name: 'GFP', color: [0, 255, 0] },
+        { name: 'RFP', color: [255, 0, 0] },
+      ]);
+      assert.equal(page.info.preferChannels, true);
+      assert.deepEqual(page.info.pixelSize, { x: 0.5 * 1e-6, y: 0.5 * 1e-6 });
+      assert.equal(page.info.levels.length, 2, 'the SubIFD level of every channel');
+      assert.deepEqual(await lib.readPixel(page, 30, 17), [0, 1, 2].map((c) => v(c, 30, 17)));
+      // Samples of any channels, in any order, at full size and from each channel's reduced level.
+      const full = await lib.readRegion(page, page.images[0], [0, 0, 48, 40], 48, 40, {}, [2, 0]);
+      assert.equal(full.data[0][17 * 48 + 30], v(2, 30, 17));
+      assert.equal(full.data[1][17 * 48 + 30], v(0, 30, 17));
+      const reduced = await lib.readRegion(page, page.images[1], [0, 0, 24, 20], 24, 20, {}, [1]);
+      assert.equal(reduced.data[0][5 * 24 + 7], v(1, 14, 10));
+    }
+    // Progress and partial rows of the channels' reads, together.
+    const page = tiff.pages[5];
+    let last = [0, 0];
+    const rows = [];
+    const region = await lib.readRegion(page, page.images[0], [0, 0, 48, 40], 24, 20, {
+      onProgress: (done, total) => (last = [done, total]),
+      onRows: (count, snapshot) => rows.push([count, snapshot().length]),
+    });
+    assert.equal(region.data.length, 3);
+    assert.ok(last[0] === last[1] && last[1] > 0, `progress ${last}`);
+    assert.ok(rows.every(([, samples]) => samples === 3), JSON.stringify(rows));
+    // The OME-XML is the description of each plane's page.
+    assert.ok(page.info.texts.some((text) => text.root === 'OME'));
+    assert.match(await lib.readTextTag(page.textImage, 270), /^<\?xml/);
+    // The RGB series.
+    const overview = tiff.pages[8];
+    assert.deepEqual(overview.info.ome, { series: 1, z: 0, t: 0 });
+    assert.equal(overview.info.colorModel, 'rgb');
+    assert.equal(overview.info.name, 'Overview');
+  }),
+);
+
+await test('ome_order.ome.tif: planes placed by TiffData, in another dimension order', () =>
+  withFixture('ome_order.ome.tif', async (tiff) => {
+    const [series] = tiff.info.ome.series;
+    assert.deepEqual([series.dimensionOrder, series.sizeC, series.sizeZ, series.sizeT, series.acquired], ['XYCTZ', 2, 3, 1, '2026-11-30T09:15:00']);
+    assert.equal(tiff.pages.length, 3);
+    for (let z = 0; z < 3; z++) {
+      const page = tiff.pages[z];
+      assert.deepEqual(page.info.ome, { series: 0, z, t: 0 });
+      assert.deepEqual(await lib.readPixel(page, 5, 3), [1000 * z + 8, 1000 * z + 108]);
+      // No colours given: the viewer's; a pixel of 250 nm, the same across.
+      assert.deepEqual(page.info.bands, [{ name: 'A' }, { name: 'B' }]);
+      assert.deepEqual(page.info.pixelSize, { x: 250 * 1e-9, y: 250 * 1e-9 });
+    }
+  }),
+);
+
+await test('ome_multifile.ome.tif: planes in another file are not read; the pages of this one are shown', () =>
+  withFixture('ome_multifile.ome.tif', async (tiff) => {
+    assert.deepEqual(tiff.info.ome.series, []);
+    assert.match(tiff.info.ome.note, /other files/);
+    assert.equal(tiff.pages.length, 1);
+    assert.equal(tiff.pages[0].info.ome, undefined);
+    assert.deepEqual(await lib.readPixel(tiff.pages[0], 3, 3), [7]);
+  }),
+);
+
+await test('OME-XML: colours, units, and what is not OME', () => {
+  assert.deepEqual(lib.omeColor('-1'), [255, 255, 255]);
+  assert.deepEqual(lib.omeColor('255'), [0, 0, 0]);
+  assert.equal(lib.omeColor('red'), undefined);
+  assert.equal(lib.isOmeXml('<?xml version="1.0"?>\n<OME xmlns="x"><Image/></OME>'), true);
+  assert.equal(lib.isOmeXml('<ome:OME xmlns:ome="x"/>'), true);
+  assert.equal(lib.isOmeXml('ImageJ=1.54f'), false);
+  assert.equal(lib.isOmeXml('<GDALMetadata/>'), false);
+  const xml = (attributes, inner = '') =>
+    `<OME><Image Name="x"><Pixels DimensionOrder="XYZCT" Type="uint8" SizeX="4" SizeY="4" SizeC="1" SizeZ="2" SizeT="1" ${attributes}>${inner}</Pixels></Image></OME>`;
+  // Micrometres by default; Y as X where not given; a pixel unit has no physical size.
+  assert.deepEqual(lib.readOme(xml('PhysicalSizeX="2" PhysicalSizeY="3"')).images[0].physical, { x: 2e-6, y: 3e-6, z: undefined });
+  assert.deepEqual(lib.readOme(xml('PhysicalSizeX="1" PhysicalSizeXUnit="mm"')).images[0].physical.x, 1e-3);
+  assert.equal(lib.readOme(xml('PhysicalSizeX="1" PhysicalSizeXUnit="pixel"')).images[0].physical.x, undefined);
+  // Without TiffData, planes are the IFDs in order; one TiffData without IFD or PlaneCount covers them all.
+  assert.deepEqual(lib.readOme(xml('')).images[0].ifds, [0, 1]);
+  assert.deepEqual(lib.readOme(xml('', '<TiffData/>')).images[0].ifds, [0, 1]);
+  assert.deepEqual(lib.readOme(xml('', '<TiffData IFD="5"/>')).images[0].ifds, [5, -1]);
+  // An RGB channel counts once.
+  const rgb = lib.readOme('<OME><Image><Pixels DimensionOrder="XYCZT" SizeX="4" SizeY="4" SizeC="3" SizeZ="1" SizeT="1"><Channel SamplesPerPixel="3"/></Pixels></Image></OME>');
+  assert.equal(rgb.images[0].sizeC, 1);
+  assert.equal(lib.readOme('<GDALMetadata/>'), undefined);
+});
+
 console.log('Display');
 const bandValue = (k, x, y) => x * (k + 1) * 100 + y * 7;
 await test('multiband_u16.tif: one band, in grey or a colour map', () =>
@@ -1482,7 +1594,9 @@ await test('text tags: their kind, root, length and start, and their whole text'
     assert.equal(description.preview.length, 1501);
     assert.equal(software.label, 'Software');
     assert.equal(software.preview, 'tifffile.py');
-    assert.deepEqual(tiff.pages[1].info.texts.map((t) => t.label), ['Software']);
+    // An OME-TIFF: its three channels, in three IFDs, are one page, which shows the first IFD's texts.
+    assert.equal(tiff.pages.length, 1);
+    assert.deepEqual(tiff.info.ome.series.map((s) => [s.name, s.sizeC]), [['cells', 3]]);
     const whole = await lib.readTextTag(tiff.pages[0].images[0], 270);
     assert.equal(whole.length, description.length);
     assert.match(whole, /PhysicalSizeXUnit="µm"/, 'UTF-8 in an ASCII tag');

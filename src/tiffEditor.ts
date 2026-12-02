@@ -297,6 +297,20 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
       <span>Page</span>
       <select id="page" title="Page (PageUp / PageDown)"></select>
     </label>
+    <label class="group" id="seriesGroup" hidden>
+      <span>Series</span>
+      <select id="series" title="Image of the file"></select>
+    </label>
+    <div class="group" id="zGroup" hidden title="Z section (PageUp / PageDown)">
+      <label for="zSlider">Z</label>
+      <input id="zSlider" class="plane" type="range" min="0" max="0" step="1" value="0">
+      <span id="zLabel" class="plane-label"></span>
+    </div>
+    <div class="group" id="tGroup" hidden title="Time point (Shift+PageUp / Shift+PageDown)">
+      <label for="tSlider">T</label>
+      <input id="tSlider" class="plane" type="range" min="0" max="0" step="1" value="0">
+      <span id="tLabel" class="plane-label"></span>
+    </div>
     <div class="group">
       <button id="zoomOut" title="Zoom out (-)" aria-label="Zoom out">&minus;</button>
       <span id="zoomLabel" class="zoom-label">&ndash;</span>
@@ -331,6 +345,7 @@ export class TiffEditorProvider implements vscode.CustomReadonlyEditorProvider<T
   <div id="main">
     <div id="stage" tabindex="0" data-vscode-context='{"webviewSection":"image","preventDefaultContextMenuItems":true}'>
       <canvas id="canvas"></canvas>
+      <div id="scaleBar" hidden><span id="scaleBarLabel"></span><div id="scaleBarLine"></div></div>
       <div id="progress" hidden><div id="progressBar"></div></div>
       <div id="message" hidden></div>
     </div>

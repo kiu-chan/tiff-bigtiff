@@ -104,6 +104,43 @@ select[hidden] {
   max-width: 10em;
 }
 
+#toolbar input.plane {
+  width: 110px;
+  margin: 0;
+  accent-color: var(--vscode-button-background);
+}
+
+#toolbar .plane-label {
+  min-width: 4em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#scaleBar {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  pointer-events: none;
+  color: #fff;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 0 2px #000, 0 0 3px #000;
+}
+
+#scaleBar[hidden] {
+  display: none;
+}
+
+#scaleBarLine {
+  height: 4px;
+  background: #fff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.7);
+}
+
 #adjust input[aria-invalid='true'] {
   border-color: var(--vscode-inputValidation-errorBorder, #be1100);
 }

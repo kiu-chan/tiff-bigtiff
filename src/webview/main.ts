@@ -37,6 +37,7 @@ import {
   type FileInfo,
   type HostToWebview,
   type MainToWorker,
+  type OmeSeriesInfo,
   type PageInfo,
   type PixelWindow,
   type TextTagInfo,
@@ -62,7 +63,7 @@ interface SavedState {
   range?: [number, number] | null;
   colormap?: ColormapName;
   bands?: number[];
-  /** Channels shown each in its colour, instead of `bands`. */
+  /** Channels shown each in its colour, instead of `bands`; absent: as the page's metadata says. */
   channelMode?: boolean;
   /** The choices made for each channel, by sample. */
   channels?: (ChannelChoice | null)[];
@@ -137,6 +138,17 @@ const canvas = $<HTMLCanvasElement>('canvas');
 const ctx = canvas.getContext('2d')!;
 const pageGroup = $<HTMLLabelElement>('pageGroup');
 const pageSelect = $<HTMLSelectElement>('page');
+const seriesGroup = $<HTMLLabelElement>('seriesGroup');
+const seriesSelect = $<HTMLSelectElement>('series');
+const zGroup = $<HTMLDivElement>('zGroup');
+const zSlider = $<HTMLInputElement>('zSlider');
+const zLabel = $<HTMLSpanElement>('zLabel');
+const tGroup = $<HTMLDivElement>('tGroup');
+const tSlider = $<HTMLInputElement>('tSlider');
+const tLabel = $<HTMLSpanElement>('tLabel');
+const scaleBar = $<HTMLDivElement>('scaleBar');
+const scaleBarLine = $<HTMLDivElement>('scaleBarLine');
+const scaleBarLabel = $<HTMLSpanElement>('scaleBarLabel');
 const bandsGroup = $<HTMLDivElement>('bandsGroup');
 const bandsSelect = $<HTMLSelectElement>('bands');
 const bandSelects = ['bandR', 'bandG', 'bandB'].map((id) => $<HTMLSelectElement>(id));
@@ -204,8 +216,11 @@ let panelId = '';
 // The user's choices of display, kept across pages; undefined: the page's default.
 /** [] for the page's own colours, [band], or [red, green, blue]. */
 let bands: number[] = [];
-/** Whether channels are shown, each in its colour and added together (as fluorescence images are), instead of `bands`. */
-let channelMode = false;
+/**
+ * Whether channels are shown, each in its colour and added together (as
+ * fluorescence images are), instead of `bands`; undefined: if the page's metadata says they are channels.
+ */
+let channelMode: boolean | undefined;
 /** The user's choices for each channel, by sample. */
 let channelChoices: (ChannelChoice | undefined)[] = [];
 /** The channel whose histogram and range the panel shows, by sample. */
@@ -363,7 +378,7 @@ async function start(fileSize: number): Promise<void> {
     return;
   }
   worker = created;
-  postToWorker({ type: 'open', fileSize, script, threads: decoderThreads() });
+  postToWorker({ type: 'open', fileSize, script, threads: decoderThreads(), fileName });
 }
 
 function clearTiles(): void {
@@ -545,10 +560,85 @@ function setupPages(): void {
       return option;
     }),
   );
-  pageGroup.hidden = pages.length < 2;
+  // An OME-TIFF: its images (series), each with its Z sections and time points, then the pages no image holds.
+  const series = info!.ome?.series ?? [];
+  const others = pages.flatMap((page, i) => (page.ome ? [] : [i]));
+  pageGroup.hidden = pages.length < 2 || series.length > 0;
+  setOptions(seriesSelect, [
+    ...series.map((s, i): [string, string] => [`s${i}`, `${s.name} (${seriesSize(s)})`]),
+    ...others.map((i): [string, string] => [`p${i}`, `${pages[i].name ?? `Page ${i + 1}`} (${pages[i].width} × ${pages[i].height})`]),
+  ]);
+  seriesGroup.hidden = series.length === 0 || series.length + others.length < 2;
 }
 
-function selectPage(index: number, keepView = false): void {
+function seriesSize(series: OmeSeriesInfo): string {
+  const plural = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`;
+  return [
+    `${series.sizeX} × ${series.sizeY}`,
+    ...(series.sizeC > 1 ? [plural(series.sizeC, 'channel')] : []),
+    ...(series.sizeZ > 1 ? [`${series.sizeZ} Z`] : []),
+    ...(series.sizeT > 1 ? [`${series.sizeT} T`] : []),
+  ].join(', ');
+}
+
+/** The OME series of a page, if it is a plane of one. */
+function seriesOf(page: PageInfo): OmeSeriesInfo | undefined {
+  return page.ome && info?.ome?.series[page.ome.series];
+}
+
+/** Shows the series of the page, and where it is in Z and T. */
+function updatePlaneControls(page: PageInfo): void {
+  const series = seriesOf(page);
+  if (!seriesGroup.hidden) {
+    seriesSelect.value = page.ome ? `s${page.ome.series}` : `p${pageIndex}`;
+  }
+  const controls = [
+    [zGroup, zSlider, zLabel, page.ome?.z ?? 0, series?.sizeZ ?? 1],
+    [tGroup, tSlider, tLabel, page.ome?.t ?? 0, series?.sizeT ?? 1],
+  ] as const;
+  for (const [group, slider, label, at, size] of controls) {
+    group.hidden = size < 2;
+    slider.max = String(size - 1);
+    slider.value = String(at);
+    label.textContent = `${at + 1} / ${size}`;
+  }
+  if (series?.zStep && page.ome) {
+    zLabel.textContent += `, ${formatLength(page.ome.z * series.zStep, series.zStep * 10)}`;
+  }
+}
+
+/**
+ * Shows another Z section or time point of the series shown. The view stays, and
+ * the tiles on screen until the new ones replace them.
+ */
+function goToPlane(z: number, t: number): void {
+  const page = currentPage();
+  const series = page && seriesOf(page);
+  if (!page?.ome || !series) return;
+  const zz = Math.max(0, Math.min(series.sizeZ - 1, z));
+  const tt = Math.max(0, Math.min(series.sizeT - 1, t));
+  if (zz !== page.ome.z || tt !== page.ome.t) {
+    selectPage(series.firstPage + tt * series.sizeZ + zz, true, true);
+  }
+}
+
+/** The next or previous Z section (or time point, with `time` or if there is one only), else page. */
+function stepPlane(delta: number, time: boolean): void {
+  const page = currentPage();
+  const series = page && seriesOf(page);
+  if (page?.ome && series && (series.sizeZ > 1 || series.sizeT > 1)) {
+    if (time || series.sizeZ === 1) goToPlane(page.ome.z, page.ome.t + delta);
+    else goToPlane(page.ome.z + delta, page.ome.t);
+  } else {
+    changePage(delta);
+  }
+}
+
+/**
+ * Shows a page. `keepView`: at the same zoom and position, if it is of the same
+ * size; `keepTiles`: and the tiles on screen until the new ones replace them (another plane of a series).
+ */
+function selectPage(index: number, keepView = false, keepTiles = false): void {
   const page = info?.pages[index];
   if (!page) {
     showMessage('This file contains no images.');
@@ -560,7 +650,14 @@ function selectPage(index: number, keepView = false): void {
   shownSize = size;
   pageIndex = index;
   pageSelect.value = String(index);
-  clearTiles();
+  if (sameSize && keepTiles) {
+    generation++;
+    requested = new Map();
+    lastRequest = '';
+    failed.clear();
+  } else {
+    clearTiles();
+  }
   showMessage(undefined);
 
   stage.dataset.vscodeContext = JSON.stringify({
@@ -571,6 +668,8 @@ function selectPage(index: number, keepView = false): void {
     tiffLatLon: page.geo?.latLon != null,
   });
   statusSize.textContent = `${page.width} × ${page.height}`;
+  updatePlaneControls(page);
+  refreshReadout(page);
   updateDisplayControls();
   requestStats();
   drawHistogram();
@@ -806,14 +905,15 @@ function whenLoaded(timeout: number): Promise<void> {
 
 /** Whether the page is shown as channels, each in its colour. */
 function showsChannels(page: PageInfo): boolean {
-  return channelMode && canShowChannels(page);
+  return (channelMode ?? page.preferChannels === true) && canShowChannels(page);
 }
 
 /** Every channel of the page, with the user's choices or the defaults. */
 function pageChannels(page: PageInfo): Channel[] {
   return selectableBands(page).map((sample, i) => {
     const choice = channelChoices[sample];
-    return { sample, color: choice?.color ?? defaultChannelColor(i, page), range: choice?.range ?? null, visible: !choice?.hidden };
+    const color = choice?.color ?? page.bands[sample]?.color ?? defaultChannelColor(i, page);
+    return { sample, color, range: choice?.range ?? null, visible: !choice?.hidden };
   });
 }
 
@@ -1502,7 +1602,7 @@ function applySavedDisplay(saved: SavedState): void {
   customRange = Array.isArray(range) && range.length === 2 && range.every(Number.isFinite) && range[1] > range[0] ? [range[0], range[1]] : null;
   colormapChoice = isColormap(saved.colormap) ? saved.colormap : undefined;
   bands = Array.isArray(saved.bands) && saved.bands.every(Number.isInteger) ? saved.bands.slice(0, 3) : [];
-  channelMode = saved.channelMode === true;
+  channelMode = typeof saved.channelMode === 'boolean' ? saved.channelMode : undefined;
   channelChoices = Array.isArray(saved.channels) ? saved.channels.map(savedChannel) : [];
   selectedChannel = Number.isInteger(saved.channel) ? saved.channel! : 0;
   histogramOpen = saved.histogram === true;
@@ -1587,6 +1687,7 @@ function layout(delay?: number): void {
   }
   clampView();
   updateZoomLabel();
+  updateScaleBar();
   draw();
   scheduleTiles(delay);
 }
@@ -1606,6 +1707,51 @@ function zoomTo(scale: number, anchorX = stage.clientWidth / 2, anchorY = stage.
 function setFit(mode: 'auto' | 'fit'): void {
   fitMode = mode;
   layout();
+}
+
+/** Lengths in a unit that suits them, from kilometres to picometres. */
+const LENGTH_UNITS: [string, number][] = [
+  ['km', 1e3],
+  ['m', 1],
+  ['mm', 1e-3],
+  ['µm', 1e-6],
+  ['nm', 1e-9],
+  ['pm', 1e-12],
+];
+
+/** The largest unit not larger than a length (in metres), and its metres. */
+function lengthUnit(metres: number): [string, number] {
+  return LENGTH_UNITS.find(([, f]) => metres >= f) ?? LENGTH_UNITS[LENGTH_UNITS.length - 1];
+}
+
+/** A length in the unit that suits it, or that suits `scale` (e.g. the step of a series of lengths, which may start at 0). */
+function formatLength(metres: number, scale = metres): string {
+  const [unit, f] = lengthUnit(scale);
+  return `${formatNumber(Number((metres / f).toPrecision(6)))} ${unit}`;
+}
+
+/** Where the centre of a pixel is, from the top left corner of the image, in a unit in which a pixel is 0.001 or more. */
+function physicalPosition(size: { x: number; y: number }, x: number, y: number): string {
+  const [unit, f] = lengthUnit(Math.max(size.x, size.y) * 1000);
+  const at = (pixel: number, length: number) => formatNumber(Number((((pixel + 0.5) * length) / f).toPrecision(6)));
+  return `${at(x, size.x)}, ${at(y, size.y)} ${unit}`;
+}
+
+/** Bars of scale this long, about: 1, 2 or 5 units of a power of ten. */
+const SCALE_BAR_PIXELS = 100;
+
+/** A scale bar, for pages whose pixel size is known: a round length about SCALE_BAR_PIXELS across. */
+function updateScaleBar(): void {
+  const page = currentPage();
+  const size = page?.pixelSize;
+  scaleBar.hidden = !size || !!page.unsupported;
+  if (!size) return;
+  const perPixel = size.x / view.scale; // metres per CSS pixel
+  const wanted = SCALE_BAR_PIXELS * perPixel;
+  const power = 10 ** Math.floor(Math.log10(wanted));
+  const length = [5, 2, 1].map((m) => m * power).find((l) => l <= wanted * 1.5) ?? power;
+  scaleBarLine.style.width = `${Math.round(length / perPixel)}px`;
+  scaleBarLabel.textContent = formatLength(length);
 }
 
 function updateZoomLabel(): void {
@@ -2004,9 +2150,27 @@ function renderInfo(): void {
     if (lines.length) gdalRows.push([bandLabel(page, i), lines.join('\n')]);
   });
   gdalRows.push(...page.gdalItems);
+  // OME-XML: the series of the page, and where the page is in it.
+  const omeRows: [string, string][] = [];
+  const series = seriesOf(page);
+  if (series && page.ome) {
+    const count = info.ome!.series.length;
+    omeRows.push(['Series', count > 1 ? `${page.ome.series + 1} of ${count}: ${series.name}` : series.name]);
+    omeRows.push(['Size', seriesSize(series)]);
+    if (series.sizeZ > 1 || series.sizeT > 1) omeRows.push(['Plane', `Z ${page.ome.z + 1}, T ${page.ome.t + 1}`]);
+    omeRows.push(['Channels', series.channels.map((name, i) => name || `Channel ${i + 1}`).join(', ')]);
+    omeRows.push(['Dimension order', series.dimensionOrder], ['Pixel type', series.pixelType]);
+  }
+  // Small lengths in the unit of ten of them: 0.5 µm rather than 500 nm.
+  const { pixelSize } = page;
+  if (pixelSize) omeRows.push(['Pixel size', `${formatLength(pixelSize.x, pixelSize.x * 10)} × ${formatLength(pixelSize.y, pixelSize.y * 10)}`]);
+  if (series?.zStep) omeRows.push(['Z step', formatLength(series.zStep, series.zStep * 10)]);
+  if (series?.acquired) omeRows.push(['Acquired', series.acquired]);
+  if (info.ome?.note) omeRows.push(['Note', info.ome.note]);
   infoPanel.replaceChildren(
     ...section('File', fileRows),
     ...section(info.pages.length > 1 ? `Page ${pageIndex + 1}` : 'Image', pageRows),
+    ...(omeRows.length ? section(info.ome ? 'OME-TIFF' : 'Physical size', omeRows) : []),
     ...(geoRows.length ? section('Georeferencing', geoRows) : []),
     ...(gdalRows.length ? section('GDAL metadata', gdalRows) : []),
     ...(page.texts.length || page.tags.length ? section('Tags', [...page.texts.map(textRow), ...page.tags]) : []),
@@ -2239,6 +2403,24 @@ stage.addEventListener('dblclick', (event) => {
   }
 });
 
+/** The pixel under the pointer, read again from the page now shown (e.g. another Z section, with the pointer still). */
+function refreshReadout(page: PageInfo): void {
+  if (!pointed) return;
+  const { x, y } = pointed;
+  statusValue.textContent = '';
+  if (x >= page.width || y >= page.height || page.unsupported) {
+    statusPos.textContent = '';
+    statusGeo.textContent = '';
+    pixelReq = 0;
+    pointed = undefined;
+    return;
+  }
+  statusGeo.textContent = page.geo ? describeLocation(page.geo, x, y) : page.pixelSize ? physicalPosition(page.pixelSize, x, y) : '';
+  pointed = { x, y, values: null };
+  pixelReq = ++requestCounter;
+  postToWorker({ type: 'pixel', reqId: pixelReq, page: pageIndex, x, y });
+}
+
 function updatePointerReadout(event: MouseEvent): void {
   const page = currentPage();
   if (!page || page.unsupported) {
@@ -2258,7 +2440,7 @@ function updatePointerReadout(event: MouseEvent): void {
     return;
   }
   statusPos.textContent = `x ${x}, y ${y}`;
-  statusGeo.textContent = page.geo ? describeLocation(page.geo, x, y) : '';
+  statusGeo.textContent = page.geo ? describeLocation(page.geo, x, y) : page.pixelSize ? physicalPosition(page.pixelSize, x, y) : '';
   pointed = { x, y, values: null };
   pixelReq = ++requestCounter;
   postToWorker({ type: 'pixel', reqId: pixelReq, page: pageIndex, x, y });
@@ -2303,11 +2485,11 @@ document.addEventListener('keydown', (event) => {
       break;
     case 'PageDown':
     case ']':
-      changePage(1);
+      stepPlane(1, event.shiftKey);
       break;
     case 'PageUp':
     case '[':
-      changePage(-1);
+      stepPlane(-1, event.shiftKey);
       break;
     case 'i':
     case 'I':
@@ -2356,6 +2538,21 @@ $('actual').addEventListener('click', () => zoomTo(1));
 infoToggle.addEventListener('click', toggleInfo);
 histToggle.addEventListener('click', () => setHistogramOpen(!histogramOpen));
 pageSelect.addEventListener('change', () => selectPage(Number(pageSelect.value)));
+seriesSelect.addEventListener('change', () => {
+  const value = seriesSelect.value;
+  const series = value.startsWith('s') ? info?.ome?.series[Number(value.slice(1))] : undefined;
+  if (!series) {
+    selectPage(Number(value.slice(1)));
+    return;
+  }
+  // The same Z section and time point, as far as the series has them.
+  const at = currentPage()?.ome;
+  const z = Math.min(at?.z ?? 0, series.sizeZ - 1);
+  const t = Math.min(at?.t ?? 0, series.sizeT - 1);
+  selectPage(series.firstPage + t * series.sizeZ + z);
+});
+zSlider.addEventListener('input', () => goToPlane(Number(zSlider.value), currentPage()?.ome?.t ?? 0));
+tSlider.addEventListener('input', () => goToPlane(currentPage()?.ome?.z ?? 0, Number(tSlider.value)));
 
 toneSelect.addEventListener('change', () => {
   const page = currentPage();

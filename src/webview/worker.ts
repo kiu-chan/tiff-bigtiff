@@ -573,7 +573,7 @@ async function handleText(message: Extract<MainToWorker, { type: 'text' }>): Pro
   try {
     const tiff = await opened!;
     const page = tiff.pages[message.page];
-    text = (page && (await readTextTag(page.images[0], message.tag))?.slice(0, MAX_TEXT_LENGTH)) ?? null;
+    text = (page && (await readTextTag(page.textImage ?? page.images[0], message.tag))?.slice(0, MAX_TEXT_LENGTH)) ?? null;
   } catch {
     // Null: the viewer says the text could not be read.
   }
@@ -590,7 +590,7 @@ function onMessage(message: MainToWorker): void {
       script = message.script;
       setThreads(message.threads);
       source = new MessageSource(message.fileSize, requestBytes);
-      opened = openTiff(source);
+      opened = openTiff(source, message.fileName);
       opened.then(
         (tiff) => post({ type: 'opened', info: tiff.info }),
         (error) => post({ type: 'openError', message: errorMessage(error) }),

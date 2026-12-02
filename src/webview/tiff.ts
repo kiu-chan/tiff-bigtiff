@@ -14,6 +14,8 @@ import {
   type BandInfo,
   type LatLonConversion,
   type LevelInfo,
+  type OmeInfo,
+  type OmeSeriesInfo,
   type PageInfo,
   type PixelWindow,
   type TextTagInfo,
@@ -26,6 +28,7 @@ import { canDecodeJpegScaled, JpegDecoder, usesNativeJpeg } from './jpeg';
 import { Jpeg2000Decoder } from './jpeg2000';
 import { describeUnsupportedJpegXl, JPEGXL_COMPRESSIONS, JpegXlDecoder } from './jpegxl';
 import { LzmaDecoder } from './lzma';
+import { isOmeXml, readOme, type OmeImage } from './ome';
 import { LzwDecoder } from './lzw';
 import type { MessageSource } from './messageSource';
 
@@ -375,6 +378,14 @@ export interface Page {
    * every sample: transparent, and left out of averages and statistics.
    */
   mask?: GeoTIFFImage[];
+  /**
+   * Where each sample is read from, for a page made of other pages' samples (the
+   * channels of a plane of an OME-TIFF, each in its own IFD): a page and its sample.
+   * `images` are then the first one's levels that all of them have.
+   */
+  planes?: { page: Page; sample: number }[];
+  /** The image whose text tags the page shows (OME-XML is in the first IFD only); its first otherwise. */
+  textImage?: GeoTIFFImage;
 }
 
 export interface OpenedTiff {
@@ -431,7 +442,8 @@ function formatRational(value: unknown): string {
   return parts.length ? String(parts[0]) : '';
 }
 
-export async function openTiff(source: MessageSource): Promise<OpenedTiff> {
+/** Opens a TIFF file; `fileName` (without its folder) tells the planes of an OME-TIFF in it from those of other files. */
+export async function openTiff(source: MessageSource, fileName?: string): Promise<OpenedTiff> {
   registerDecoders();
   const tiff = await GeoTIFF.fromSource(source as never);
   const ifdCount = await tiff.getImageCount();
@@ -503,17 +515,151 @@ export async function openTiff(source: MessageSource): Promise<OpenedTiff> {
     }),
   );
 
+  const ome = await omePages(pages, fileName);
+  const shown = ome?.pages ?? pages;
   const t = tiff as unknown as { bigTiff: boolean; littleEndian: boolean };
   return {
     tiff,
-    pages,
+    pages: shown,
     info: {
       bigTiff: t.bigTiff,
       littleEndian: t.littleEndian,
       fileSize: source.fileSize,
       ifdCount,
-      pages: pages.map((p) => p.info),
+      pages: shown.map((p) => p.info),
+      ...(ome && { ome: ome.info }),
     },
+  };
+}
+
+/**
+ * The pages of an OME-TIFF: those of each plane (Z section and time point) of
+ * each of its images, with their channels, in order of time, then of Z; then the
+ * pages of the file that no image holds. Undefined if the file is not OME-TIFF.
+ * An image whose planes are not all in this file, or do not match, is not shown
+ * as such: its IFDs stay pages of their own.
+ */
+async function omePages(pages: Page[], fileName?: string): Promise<{ pages: Page[]; info: OmeInfo } | undefined> {
+  const first = pages.find((page) => page.info.ifd === 0);
+  const description = first && (await readTextTag(first.images[0], Tag.ImageDescription));
+  const metadata = description && isOmeXml(description) ? readOme(description, fileName) : undefined;
+  if (!first || !metadata) {
+    return undefined;
+  }
+  const byIfd = new Map(pages.map((page) => [page.info.ifd, page]));
+  const used = new Set<Page>();
+  const shown: Page[] = [];
+  const series: OmeSeriesInfo[] = [];
+  let skipped = 0;
+  for (const image of metadata.images) {
+    const planes = image.ifds.map((ifd) => byIfd.get(ifd));
+    if (planes.some((plane) => !plane || used.has(plane)) || !planesMatch(planes as Page[], image)) {
+      skipped++;
+      continue;
+    }
+    const index = series.length;
+    const name = image.name || `Series ${index + 1}`;
+    series.push({
+      name,
+      firstPage: shown.length,
+      sizeX: image.sizeX,
+      sizeY: image.sizeY,
+      sizeC: image.sizeC,
+      sizeZ: image.sizeZ,
+      sizeT: image.sizeT,
+      dimensionOrder: image.dimensionOrder,
+      pixelType: image.pixelType,
+      zStep: image.physical.z,
+      channels: image.channels.map((c) => c.name ?? ''),
+      acquired: image.acquired,
+    });
+    const { x, y } = image.physical;
+    // One contrast for the whole series, from the statistics of the first plane shown, as Z and T change.
+    const stats = new Map<number, SampleStats>();
+    for (let t = 0; t < image.sizeT; t++) {
+      for (let z = 0; z < image.sizeZ; z++) {
+        const at = image.sizeC * (z + image.sizeZ * t);
+        const channels = planes.slice(at, at + image.sizeC) as Page[];
+        channels.forEach((plane) => used.add(plane));
+        const page = channels.length === 1 ? channels[0] : channelsPage(channels, image);
+        Object.assign(page.info, {
+          name,
+          ome: { series: index, z, t },
+          texts: first.info.texts,
+          ...((x || y) && { pixelSize: { x: x ?? y!, y: y ?? x! } }),
+        });
+        page.textImage = first.images[0];
+        page.sampleStats = stats;
+        shown.push(page);
+      }
+    }
+  }
+  shown.push(...pages.filter((page) => !used.has(page)));
+  const note = metadata.elsewhere
+    ? 'Some planes are in other files (a multi-file OME-TIFF), which are not read: the images they belong to are shown as the pages of this file.'
+    : skipped
+      ? 'Some images do not match the pages of this file: they are shown as its pages.'
+      : undefined;
+  return { pages: shown, info: { series, ...(note && { note }) } };
+}
+
+/** Whether pages can be the planes of an OME image: its size, the same samples, one each if there are several channels. */
+function planesMatch(planes: Page[], image: OmeImage): boolean {
+  const [first] = planes;
+  return planes.every(
+    (plane) =>
+      plane.info.width === image.sizeX &&
+      plane.info.height === image.sizeY &&
+      plane.format === first.format &&
+      plane.info.bitsPerSample[0] === first.info.bitsPerSample[0] &&
+      (image.sizeC === 1 || (plane.info.samplesPerPixel === 1 && plane.info.colorModel === 'gray')),
+  );
+}
+
+/** A page whose samples are the channels of an OME plane: the samples of other pages (one each), read together. */
+function channelsPage(channels: Page[], image: OmeImage): Page {
+  const [first] = channels;
+  // The pyramid levels that every channel has, of the same size.
+  let levels = first.images.length;
+  for (const channel of channels) {
+    let k = 0;
+    while (k < levels && k < channel.images.length && sameSize(channel.images[k], first.images[k])) k++;
+    levels = k;
+  }
+  const info: PageInfo = {
+    ...first.info,
+    samplesPerPixel: channels.length,
+    bitsPerSample: channels.map((channel) => channel.info.bitsPerSample[0]),
+    colorModel: 'gray',
+    alphaSample: null,
+    hasAlpha: channels.some((channel) => channel.info.hasAlpha),
+    masked: channels.some((channel) => channel.info.masked) || undefined,
+    levels: first.info.levels.slice(0, levels),
+    sampleLabels: image.channels.map((channel, i) => channel.name ?? `S${i}`),
+    bands: image.channels.map((channel) => ({
+      ...(channel.name && { name: channel.name }),
+      ...(channel.color && { color: channel.color }),
+    })),
+    gdalItems: [],
+    preferChannels: true,
+    unsupported: channels.find((channel) => channel.info.unsupported)?.info.unsupported,
+  };
+  if (!info.masked) delete info.masked;
+  if (!info.unsupported) delete info.unsupported;
+  return {
+    info,
+    images: first.images.slice(0, levels),
+    kind: 'gray',
+    whiteIsZero: false,
+    samples: channels.map((_, i) => i),
+    alphaAssociated: false,
+    bits: first.bits,
+    format: first.format,
+    sampleStats: new Map(),
+    scalable: channels.every((channel) => channel.scalable),
+    noDataSample: first.noDataSample,
+    noDataValue: first.noDataValue,
+    planes: channels.map((page) => ({ page, sample: 0 })),
   };
 }
 
@@ -1107,6 +1253,9 @@ async function maskBlock(
 
 /** Whether a full-resolution pixel of a page is masked (see Page.mask). */
 export async function isMasked(page: Page, x: number, y: number): Promise<boolean> {
+  if (page.planes) {
+    return (await Promise.all(page.planes.map((plane) => isMasked(plane.page, x, y)))).some(Boolean);
+  }
   const mask = page.mask?.[0];
   if (!mask) return false;
   // The pointer readout goes ahead of rendering work.
@@ -2204,6 +2353,9 @@ export async function readRegion(
   options: RegionOptions = {},
   samples: number[] = page.samples,
 ): Promise<RegionResult> {
+  if (page.planes) {
+    return readPlanes(page, image, window, outWidth, outHeight, options, samples);
+  }
   const [x0, y0, x1, y1] = window;
   const ww = x1 - x0;
   const wh = y1 - y0;
@@ -2499,8 +2651,78 @@ export async function readRegion(
   return { data: average ? finish(oh) : out, width: ow, height: oh };
 }
 
+/**
+ * `samples` of a page made of other pages' samples (see Page.planes), from the
+ * same level of each: the samples of each page read together, at once.
+ */
+async function readPlanes(
+  page: Page,
+  image: GeoTIFFImage,
+  window: PixelWindow,
+  outWidth: number,
+  outHeight: number,
+  options: RegionOptions,
+  samples: number[],
+): Promise<RegionResult> {
+  const level = page.images.indexOf(image);
+  if (level < 0) {
+    throw new Error('The image is not a level of the page.');
+  }
+  const groups = new Map<Page, { samples: number[]; at: number[] }>();
+  samples.forEach((sample, i) => {
+    const { page: source, sample: own } = page.planes![sample];
+    const group = groups.get(source) ?? { samples: [], at: [] };
+    group.samples.push(own);
+    group.at.push(i);
+    groups.set(source, group);
+  });
+  // Progress and partial results of the reads, together.
+  const progress = new Map<Page, [number, number]>();
+  const partial = new Map<Page, { rows: number; snapshot: () => Sample[] }>();
+  const assemble = (parts: Sample[][]) => {
+    const data = new Array<Sample>(samples.length);
+    [...groups.values()].forEach((group, k) => group.at.forEach((i, j) => (data[i] = parts[k][j])));
+    return data;
+  };
+  const results = await Promise.all(
+    [...groups].map(([source, group]) =>
+      readRegion(
+        source,
+        source.images[level],
+        window,
+        outWidth,
+        outHeight,
+        {
+          ...options,
+          onProgress:
+            options.onProgress &&
+            ((done, total) => {
+              progress.set(source, [done, total]);
+              const sums = [...progress.values()].reduce((sum, [d, t]) => [sum[0] + d, sum[1] + t], [0, 0]);
+              options.onProgress!(sums[0], sums[1] * (groups.size / progress.size));
+            }),
+          onRows:
+            options.onRows &&
+            ((rows, snapshot) => {
+              partial.set(source, { rows, snapshot });
+              if (partial.size === groups.size) {
+                const ready = Math.min(...[...partial.values()].map((p) => p.rows));
+                options.onRows!(ready, () => assemble([...groups.keys()].map((key) => partial.get(key)!.snapshot())));
+              }
+            }),
+        },
+        group.samples,
+      ),
+    ),
+  );
+  return { data: assemble(results.map((result) => result.data)), width: outWidth, height: outHeight };
+}
+
 /** Exact sample values of one full-resolution pixel, from the decoded tile cache. */
 export async function readPixel(page: Page, x: number, y: number): Promise<number[]> {
+  if (page.planes) {
+    return Promise.all(page.planes.map(async (plane) => (await readPixel(plane.page, x, y))[plane.sample]));
+  }
   const image = page.images[0];
   const layout = await layoutOf(image);
   const tw = image.getTileWidth();

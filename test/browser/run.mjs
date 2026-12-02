@@ -81,6 +81,8 @@ async function readout() {
   const [pos, text] = await browser.evaluate(`(async () => {
     const stage = document.getElementById('stage');
     const value = document.getElementById('statusValue');
+    // From outside the image, so that the pixel is read even if the pointer was on it.
+    stage.dispatchEvent(new PointerEvent('pointerleave', { pointerId: 1 }));
     value.textContent = '';
     const r = stage.getBoundingClientRect();
     stage.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, bubbles: true, pointerId: 1 }));
@@ -615,6 +617,74 @@ await test('channels: each in its colour, shown or hidden, with a range of its o
   assert.equal(await text('histToggle'), 'Histogram');
   assert.equal(await isHidden('channelsSection'), true);
   assert.equal(await text('histogramTitle'), 'Histogram');
+  assertNoLogs();
+});
+
+await test('OME-TIFF: series, Z and T, channels in their colours, a scale bar and positions in µm', async () => {
+  await open('ome_czt.ome.tif');
+  await stable();
+  const key = (k, shiftKey = false) => browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: '${k}', shiftKey: ${shiftKey}, bubbles: true }))`);
+  // The value of channel c at (x, y) of plane (z, t), and where it is in the range of channel c in plane (0, 0).
+  const v = (t, z, c, x, y) => 10000 * t + 1000 * z + 100 * c + ((x + 2 * y) % 100);
+  assert.equal(await isHidden('pageGroup'), true, 'series, not pages');
+  assert.deepEqual(await browser.evaluate(`Array.from(document.getElementById('series').options, (o) => o.textContent)`), [
+    'Cells (48 × 40, 3 channels, 4 Z, 2 T)',
+    'Overview (40 × 30)',
+  ]);
+  assert.deepEqual([await isHidden('zGroup'), await isHidden('tGroup')], [false, false]);
+  assert.equal(await text('zLabel'), '1 / 4, 0 µm');
+  assert.equal(await text('tLabel'), '1 / 2');
+  // Channels by default, in the colours and with the names the file gives.
+  assert.equal(await browser.evaluate(`document.getElementById('bands').value`), 'channels');
+  assert.equal(await text('histToggle'), 'Channels');
+  const { pos, values } = await readout();
+  const [x, y] = position(pos);
+  assert.deepEqual(values, [0, 1, 2].map((c) => v(0, 0, c, x, y)));
+  assert.match(await text('statusValue'), /^DAPI \d+ {2}GFP \d+ {2}RFP \d+$/);
+  assert.equal(await text('statusGeo'), `${(x + 0.5) * 0.5}, ${(y + 0.5) * 0.5} µm`);
+  // Blue, green and red, each at the same place in its range: grey.
+  const grey = (((x + 2 * y) % 100) * 255) / 99;
+  assertClose((await centre()).slice(0, 3), [grey, grey, grey], 1, 'channels of plane (0, 0)');
+  // A scale bar: a round length, as long as it should be at this zoom.
+  assert.equal(await isHidden('scaleBar'), false);
+  const [label, width, zoom] = await browser.evaluate(
+    `[document.getElementById('scaleBarLabel').textContent, document.getElementById('scaleBarLine').getBoundingClientRect().width, parseFloat(document.getElementById('zoomLabel').textContent) / 100]`,
+  );
+  assert.match(label, /^[125]0* µm$/);
+  assertClose([width], [(parseFloat(label) / 0.5) * zoom], 1, `scale bar of ${label}`);
+
+  // Z with the slider, then with the keys; T with Shift.
+  await browser.evaluate(`(() => { const s = document.getElementById('zSlider'); s.value = '2'; s.dispatchEvent(new Event('input')); })()`);
+  await stable();
+  assert.equal(await text('zLabel'), '3 / 4, 4 µm');
+  assert.deepEqual((await readout()).values, [0, 1, 2].map((c) => v(0, 2, c, x, y)));
+  await key('PageDown');
+  await key('PageDown', true);
+  await stable();
+  assert.deepEqual([await text('zLabel'), await text('tLabel')], ['4 / 4, 6 µm', '2 / 2']);
+  assert.deepEqual((await readout()).values, [0, 1, 2].map((c) => v(1, 3, c, x, y)));
+  // The contrast of the series stays that of its first plane shown: these values are far above it.
+  assert.deepEqual((await centre()).slice(0, 3), [255, 255, 255]);
+  await browser.evaluate(`document.getElementById('infoToggle').click()`);
+  const rows = await browser.evaluate(`Object.fromEntries(Array.from(document.querySelectorAll('#info dt'), (dt) => [dt.textContent, dt.nextElementSibling.textContent]))`);
+  assert.equal(rows.Series, '1 of 2: Cells');
+  assert.equal(rows.Plane, 'Z 4, T 2');
+  assert.equal(rows.Channels, 'DAPI, GFP, RFP');
+  assert.equal(rows['Pixel size'], '0.5 µm × 0.5 µm');
+  assert.equal(rows['Z step'], '2 µm');
+
+  // Restored with the webview: the series, its plane and the view.
+  await new Promise((r) => setTimeout(r, 500)); // the state is saved shortly after a change
+  await open('ome_czt.ome.tif', '', { keepState: true });
+  await stable();
+  assert.deepEqual([await text('zLabel'), await text('tLabel')], ['4 / 4, 6 µm', '2 / 2']);
+
+  // The other series: an RGB picture, without Z, T, channels or a pixel size.
+  await choose('series', 's1');
+  await stable();
+  assert.equal(await text('statusSize'), '40 × 30');
+  assert.deepEqual([await isHidden('zGroup'), await isHidden('tGroup'), await isHidden('scaleBar')], [true, true, true]);
+  assert.equal(await browser.evaluate(`document.getElementById('bands').value`), 'natural');
   assertNoLogs();
 });
 
