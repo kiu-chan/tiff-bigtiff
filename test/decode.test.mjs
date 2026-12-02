@@ -39,6 +39,7 @@ await esbuild.build({
       `export { imageJStack, lutColor, readImageJDescription, readImageJMetadata } from './src/webview/imagej.ts';`,
       `export { metresPer, planeOrder, secondsPer } from './src/webview/stack.ts';`,
       `export { isPhilips, jpegSize, readPhilips, tiffOfJpeg } from './src/webview/philips.ts';`,
+      `export { isLeica, readLeica } from './src/webview/leica.ts';`,
       `export { DecodePool } from './src/webview/pool.ts';`,
     ].join('\n'),
     resolveDir: root,
@@ -1335,6 +1336,74 @@ await test('Philips XML: detection, levels, images, and JPEG as TIFF', () => {
   assert.equal(lib.tiffOfJpeg(Uint8Array.from([0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 0, 80, 0, 120, 4])), undefined, 'CMYK');
   const images = lib.readPhilips(scanned(`<Attribute Name="PIM_DP_IMAGE_TYPE">MACROIMAGE</Attribute><Attribute Name="PIM_DP_IMAGE_DATA">/9j/\r\n4AAQ</Attribute>`)).images;
   assert.deepEqual(images.map((i) => [i.name, Array.from(i.jpeg.slice(0, 4))]), [['Macro', [0xff, 0xd8, 0xff, 0xe0]]]);
+});
+
+console.log('Leica SCN');
+await test('leica.scn: regions and the macro as series, levels and channels as the XML says, focal planes as Z', () =>
+  withFixture('leica.scn', async (tiff) => {
+    const { stack } = tiff.info;
+    assert.equal(stack.format, 'Leica SCN');
+    assert.deepEqual(
+      stack.series.map((s) => [s.name, s.firstPage, s.sizeX, s.sizeY, s.sizeC, s.sizeZ, s.sizeT, s.channels]),
+      [
+        ['Region 1', 0, 256, 192, 1, 1, 1, ['']],
+        ['Region 2', 1, 128, 96, 2, 2, 1, ['DAPI', 'FITC']],
+        ['Macro', 3, 160, 400, 1, 1, 1, ['']],
+      ],
+    );
+    assert.deepEqual(stack.items, [['Barcode', 'SCN-42'], ['Slide', 'Test slide']]);
+    assert.deepEqual(stack.series[0].items, [
+      ['Objective', '20×'],
+      ['Numerical aperture', '0.4'],
+      ['Illumination', 'brightfield'],
+      ['Scanner', 'Leica SCN400F 1.5.0 2011/09/07'],
+      ['Position on the slide', '5.00 mm, 20.00 mm'],
+    ]);
+    assert.equal(stack.series[1].zStep, 1e-6);
+    assert.equal(stack.series[0].acquired, '2026-11-30T10:00:00Z');
+    // Every IFD is a level of a page: none is left as a page of its own.
+    assert.equal(tiff.pages.length, 4);
+    const [region, fluorescence0, fluorescence1, macro] = tiff.pages;
+    assert.deepEqual(region.info.levels.map((l) => [l.width, l.height]), [[256, 192], [64, 48]]);
+    assert.deepEqual(region.info.pixelSize, { x: 0.5e-6, y: 0.5e-6 });
+    assert.equal(region.info.name, 'Region 1');
+    assert.deepEqual(await lib.readPixel(region, 200, 150), [200, 150, 77]);
+    for (const [z, page] of [fluorescence0, fluorescence1].entries()) {
+      assert.deepEqual(page.info.plane, { series: 1, z, t: 0 });
+      assert.equal(page.info.preferChannels, true);
+      assert.deepEqual(page.info.bands, [
+        { name: 'DAPI', color: [0, 0, 255] },
+        { name: 'FITC', color: [0, 255, 0] },
+      ]);
+      assert.deepEqual(page.info.levels.map((l) => [l.width, l.height]), [[128, 96], [32, 24]]);
+      assert.deepEqual(page.info.pixelSize, { x: 0.25e-6, y: 0.25e-6 });
+      assert.deepEqual(await lib.readPixel(page, 5, 3), [100 * z + 8, 100 * z + 18]);
+      // Each channel's reduced level, from the IFD the XML names.
+      const reduced = await lib.readRegion(page, page.images[1], [0, 0, 32, 24], 32, 24, {}, [0, 1]);
+      assert.deepEqual([reduced.data[0][3 * 32 + 5], reduced.data[1][3 * 32 + 5]], [100 * z + (20 + 12) % 10, 100 * z + 10 + (20 + 12) % 10]);
+    }
+    assert.deepEqual(macro.info.pixelSize, { x: 156.25e-6, y: 156.25e-6 });
+    assert.deepEqual(macro.info.levels.map((l) => l.width), [160, 40]);
+    assert.equal(stack.series[2].items.some(([key]) => key === 'Position on the slide'), false, 'the macro is the whole slide');
+    // The XML is each page's description.
+    assert.ok(macro.info.texts.some((text) => text.root === 'scn'));
+  }),
+);
+
+await test('Leica XML: detection, schemas, and images it does not make', () => {
+  const scn = (namespace, inner) => `<?xml version="1.0"?>\r\n<scn xmlns="http://www.leica-microsystems.com/scn/${namespace}"><collection sizeX="100" sizeY="100">${inner}</collection></scn>`;
+  assert.equal(lib.isLeica(scn('2010/10/01', '')), true);
+  assert.equal(lib.isLeica(scn('2010/03/10', '')), true);
+  assert.equal(lib.isLeica('<scn xmlns="http://example.com/scn/2010/10/01"/>'), false);
+  assert.equal(lib.isLeica('<OME/>'), false);
+  const image = (dimensions) => `<image><pixels sizeX="10" sizeY="10">${dimensions}</pixels><view sizeX="100" sizeY="100" offsetX="0" offsetY="0"/></image>`;
+  // An image without a full resolution is no image; none at all, no metadata.
+  assert.equal(lib.readLeica(scn('2010/10/01', image('<dimension sizeX="5" sizeY="5" r="1" ifd="1"/>'))), undefined);
+  const one = lib.readLeica(scn('2010/10/01', image('<dimension sizeX="10" sizeY="10" ifd="3"/>') + '<barcode>QUJD</barcode>'));
+  assert.deepEqual([one.images[0].ifds, one.images[0].macro, one.images[0].name], [[3], true, 'Macro']);
+  assert.deepEqual(one.items, [['Barcode', 'ABC']]);
+  // Barcodes of the older schema are as written (it is not known whether they are base64).
+  assert.deepEqual(lib.readLeica(scn('2010/03/10', image('<dimension sizeX="10" sizeY="10" ifd="0"/>') + '<barcode>QUJD</barcode>')).items, [['Barcode', 'QUJD']]);
 });
 
 console.log('Display');

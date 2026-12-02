@@ -247,18 +247,18 @@ export interface FileInfo {
   fileSize: number;
   ifdCount: number;
   pages: PageInfo[];
-  /** The hyperstacks of an OME-TIFF or of ImageJ's TIFF, as their metadata says. */
+  /** The hyperstacks of an OME-TIFF, of ImageJ's TIFF or the images of a Leica slide, as their metadata says. */
   stack?: StackInfo;
   /** What a whole-slide image's metadata says of the slide, for the info panel (Philips TIFF). */
   slide?: { format: string; items: [string, string][] };
 }
 
 /**
- * The hyperstacks (series) of a file, as OME-XML or ImageJ's description says,
+ * The hyperstacks (series) of a file, as OME-XML, ImageJ's description or Leica's XML says,
  * each shown as pages: one per Z section and time point, with its channels.
  */
 export interface StackInfo {
-  format: 'OME-TIFF' | 'ImageJ';
+  format: 'OME-TIFF' | 'ImageJ' | 'Leica SCN';
   series: SeriesInfo[];
   /** Why some images are not shown as series, if so (their planes are in other files, or do not match), or how they are read. */
   note?: string;
@@ -288,6 +288,8 @@ export interface SeriesInfo {
   /** The channels' names ('' where not given). */
   channels: string[];
   acquired?: string;
+  /** What else the metadata says of it, for the info panel (Leica's objective, illumination, position, …). */
+  items?: [string, string][];
 }
 
 /** One display tile: `window` (full-resolution pixels) rendered at outWidth × outHeight. */

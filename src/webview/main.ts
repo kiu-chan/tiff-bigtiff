@@ -950,10 +950,12 @@ function displayFor(page: PageInfo): DisplaySpec {
     const channels = pageChannels(page);
     const first = [channels[0].sample];
     const tone = toneChoice === 'custom' ? undefined : toneChoice;
+    // Channels the file says are channels (fluorescence) are stretched as data are, 8-bit ones too.
+    const data = isDataView(page, first) || page.preferChannels === true;
     return {
       bands: [],
       channels: channels.filter((c) => c.visible).map(({ sample, color, range }) => ({ sample, color, range })),
-      tone: effectiveTone(page, first, tone ?? (isDataView(page, first) ? settings.defaultContrast : 'full'), null),
+      tone: effectiveTone(page, first, tone ?? (data ? settings.defaultContrast : 'full'), null),
       range: null,
       colormap: 'grey',
     };
@@ -2194,6 +2196,7 @@ function renderInfo(): void {
   if (series?.timeStep) stackRows.push(['Time step', formatDuration(series.timeStep, series.timeStep * 10)]);
   if (series?.acquired) stackRows.push(['Acquired', series.acquired]);
   if (page.planeLabel) stackRows.push(['Label', page.planeLabel]);
+  if (series?.items) stackRows.push(...series.items);
   if (series) stackRows.push(...(info.stack!.items ?? []));
   if (info.stack?.note) stackRows.push(['Note', info.stack.note]);
   // A whole slide (Philips TIFF): what its metadata says of it, shown with its first page.

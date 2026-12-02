@@ -1,6 +1,6 @@
 /**
  * Images of channels, Z sections and time points (hyperstacks), as OME-TIFF
- * (ome.ts) and ImageJ (imagej.ts) describe them: each plane is an IFD of its
+ * (ome.ts), ImageJ (imagej.ts) and Leica SCN (leica.ts) describe them: each plane is an IFD of its
  * own, or the samples of one are the channels. tiff.ts shows each Z section at
  * each time point as a page, its channels joined.
  */
@@ -41,6 +41,8 @@ export interface StackImage {
   /** A label of each plane, at the same index, where given ('' where not). */
   labels?: string[];
   acquired?: string;
+  /** What else the metadata says of the image, for the info panel (Leica's objective, illumination, …). */
+  items?: [string, string][];
 }
 
 /**

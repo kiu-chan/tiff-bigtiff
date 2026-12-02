@@ -27,6 +27,7 @@ import { DeflateDecoder } from './deflate';
 import { canDecodeJpegScaled, JpegDecoder, usesNativeJpeg } from './jpeg';
 import { Jpeg2000Decoder } from './jpeg2000';
 import { describeUnsupportedJpegXl, JPEGXL_COMPRESSIONS, JpegXlDecoder } from './jpegxl';
+import { isLeica, readLeica, type LeicaMetadata } from './leica';
 import { LzmaDecoder } from './lzma';
 import { imageJStack, readImageJDescription, readImageJMetadata } from './imagej';
 import { isOmeXml, readOme } from './ome';
@@ -655,6 +656,10 @@ async function readStack(pages: Page[], fileName: string | undefined, fileSize: 
       }
     );
   }
+  if (isLeica(description)) {
+    const metadata = readLeica(description);
+    return metadata && leicaStack(pages, first, planes, metadata);
+  }
   const values = readImageJDescription(description);
   if (!values) {
     return undefined;
@@ -684,6 +689,30 @@ async function readStack(pages: Page[], fileName: string | undefined, fileSize: 
     }
   }
   return { format: 'ImageJ', images: [stack], first, planes, ...(note && { note }), ...(items.length && { items }) };
+}
+
+/**
+ * A Leica slide's images (see leica.ts): the IFDs of each plane's reduced
+ * resolutions become its pyramid levels (and no longer pages of their own),
+ * where they are smaller versions of it.
+ */
+function leicaStack(pages: Page[], first: Page, planes: Map<number, Page>, metadata: LeicaMetadata): Stack {
+  for (const image of metadata.images) {
+    image.ifds.forEach((ifd, p) => {
+      const page = planes.get(ifd);
+      if (!page || page.images.length !== 1) return;
+      for (const levelIfd of image.levels[p]) {
+        const level = planes.get(levelIfd);
+        if (!level || level === page || level.images.length !== 1 || !isReducedVersion(page.images[0], level.images[0], true)) continue;
+        page.images.push(level.images[0]);
+        planes.delete(levelIfd);
+        pages.splice(pages.indexOf(level), 1);
+      }
+      page.images.sort((a, b) => b.getWidth() - a.getWidth());
+      setLevels(page);
+    });
+  }
+  return { format: 'Leica SCN', images: metadata.images, first, planes, ...(metadata.items.length && { items: metadata.items }) };
 }
 
 /**
@@ -786,6 +815,7 @@ function stackPages(pages: Page[], stack: Stack): { pages: Page[]; info: StackIn
       ...(image.timeStep && { timeStep: image.timeStep }),
       channels: image.channelNames,
       ...(image.acquired && { acquired: image.acquired }),
+      ...(image.items?.length && { items: image.items }),
     });
     const { x, y } = image.physical;
     // One contrast for the whole series, from the statistics of the first plane shown, as Z and T change.

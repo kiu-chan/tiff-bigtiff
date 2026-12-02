@@ -799,6 +799,54 @@ await test('Philips TIFF: levels padded to whole tiles, tiles not written, label
   assertNoLogs();
 });
 
+await test('Leica SCN: its regions and macro as series, a region of channels and focal planes, the slide in the info panel', async () => {
+  await open('leica.scn');
+  await stable();
+  assert.equal(await isHidden('pageGroup'), true, 'series, not pages');
+  assert.deepEqual(await browser.evaluate(`Array.from(document.getElementById('series').options, (o) => o.textContent)`), [
+    'Region 1 (256 × 192)',
+    'Region 2 (128 × 96, 2 channels, 2 Z)',
+    'Macro (160 × 400)',
+  ]);
+  // Region 1, brightfield: as stored, 0.5 µm a pixel.
+  const { pos, values } = await readout();
+  const [x, y] = position(pos);
+  assert.deepEqual(values, [x, y, 77]);
+  assert.equal(await text('statusGeo'), `${(x + 0.5) * 0.5}, ${(y + 0.5) * 0.5} µm`);
+  await browser.evaluate(`document.getElementById('infoToggle').click()`);
+  const info = () =>
+    browser.evaluate(`({
+      sections: Array.from(document.querySelectorAll('#info h3'), (h) => h.textContent),
+      rows: Object.fromEntries(Array.from(document.querySelectorAll('#info dt'), (dt) => [dt.textContent, dt.nextElementSibling.textContent])),
+    })`);
+  const first = await info();
+  assert.ok(first.sections.includes('Leica SCN'), first.sections.join(', '));
+  assert.deepEqual(
+    [first.rows.Series, first.rows.Objective, first.rows['Position on the slide'], first.rows.Barcode, first.rows.Slide],
+    ['1 of 3: Region 1', '20×', '5.00 mm, 20.00 mm', 'SCN-42', 'Test slide'],
+  );
+  // Region 2: its channels in their colours, and its focal planes; 8-bit, but stretched as the default contrast says.
+  await choose('series', 's1');
+  await stable();
+  assert.equal(await browser.evaluate(`document.getElementById('bands').value`), 'channels');
+  assert.equal(await browser.evaluate(`document.getElementById('tone').value`), 'minmax');
+  assert.equal(await text('zLabel'), '1 / 2, 0 µm');
+  const second = await readout();
+  const [fx, fy] = position(second.pos);
+  assert.deepEqual(second.values, [(fx + fy) % 10, 10 + ((fx + fy) % 10)]);
+  assert.match(await text('statusValue'), /^DAPI \d+ {2}FITC \d+$/);
+  await browser.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageDown', bubbles: true }))`);
+  await stable();
+  assert.equal(await text('zLabel'), '2 / 2, 1 µm');
+  assert.deepEqual((await readout()).values, [100 + ((fx + fy) % 10), 110 + ((fx + fy) % 10)]);
+  // The macro: the whole slide, 156.25 µm a pixel (in the unit of ten of them).
+  await choose('series', 's2');
+  await stable();
+  assert.equal(await text('statusSize'), '160 × 400');
+  assert.equal((await info()).rows['Pixel size'], '0.15625 mm × 0.15625 mm');
+  assertNoLogs();
+});
+
 await test('the default colour map and contrast come from the settings', async () => {
   const settings = `&settings=${encodeURIComponent(JSON.stringify({ defaultColormap: 'magma', defaultContrast: 'full' }))}`;
   await open('multiband_u16.tif', settings);

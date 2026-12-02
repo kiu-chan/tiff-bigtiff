@@ -730,4 +730,57 @@ with open(path('philips.tiff'), 'r+b') as f:
         f.seek(tag.valueoffset + 3 * size)  # tile (3, 0)
         f.write(bytes(size))
 
+# ---------------------------------------------------------------------------
+# Leica SCN: a BigTIFF whose XML says which IFD is which. A macro image of the
+# whole slide (160 x 400, 156.25 µm a pixel) and its level; a brightfield region
+# (256 x 192, 0.5 µm, at 5 mm, 20 mm) and its level; a fluorescence region of 2
+# channels (DAPI blue, FITC green) and 2 focal planes 1 µm apart (128 x 96, values
+# 100 z + 10 c + (x + y) mod 10), its IFDs not in the order the XML lists them.
+# Nothing in the IFDs marks levels as reduced.
+ly, lx = np.mgrid[0:96, 0:128]
+fluorescence = {(c, z): (100 * z + 10 * c + (lx + ly) % 10).astype(np.uint8) for c in range(2) for z in range(2)}
+gy, gx = np.mgrid[0:192, 0:256]
+region = np.stack([(gx % 256), (gy % 256), np.full_like(gx, 77)], -1).astype(np.uint8)
+mz, mx = np.mgrid[0:400, 0:160]
+macro_image = np.stack([np.full_like(mx, 200), (mx + mz) % 200, np.full_like(mx, 30)], -1).astype(np.uint8)
+leica_ifds = [  # (what, data), in the order written
+    ('macro0', macro_image), ('macro1', macro_image[::4, ::4]),
+    ('region0', region), ('region1', region[::4, ::4]),
+    ('f1 c1 z0', fluorescence[1, 0][::4, ::4]), ('f0 c0 z1', fluorescence[0, 1]), ('f0 c0 z0', fluorescence[0, 0]),
+    ('f0 c1 z0', fluorescence[1, 0]), ('f0 c1 z1', fluorescence[1, 1]), ('f1 c0 z0', fluorescence[0, 0][::4, ::4]),
+    ('f1 c0 z1', fluorescence[0, 1][::4, ::4]), ('f1 c1 z1', fluorescence[1, 1][::4, ::4]),
+]
+ifd_of = {name: k for k, (name, _) in enumerate(leica_ifds)}
+
+
+def leica_image(name, size, dimensions, view, illumination, objective, channels=''):
+    dims = ''.join(f'<dimension sizeX="{w}" sizeY="{h}" r="{r}"{f" c={chr(34)}{c}{chr(34)}" if c is not None else ""}'
+                   f'{f" z={chr(34)}{z}{chr(34)}" if z is not None else ""} ifd="{ifd}" />' for w, h, r, c, z, ifd in dimensions)
+    return (f'<image name="{name}" uuid="urn:uuid:0"><creationDate>2026-11-30T10:00:00Z</creationDate>'
+            '<device model="Leica SCN400F;Leica SCN" version="1.5.0 2011/09/07;1.5.0" />'
+            f'<pixels sizeX="{size[0]}" sizeY="{size[1]}">{dims}</pixels>'
+            f'<view sizeX="{view[0]}" sizeY="{view[1]}" offsetX="{view[2]}" offsetY="{view[3]}" spacingZ="{view[4]}" />'
+            f'<scanSettings><objectiveSettings><objective>{objective}</objective></objectiveSettings>'
+            f'<illuminationSettings><numericalAperture>0.4</numericalAperture><illuminationSource>{illumination}</illuminationSource>'
+            f'</illuminationSettings>{channels}</scanSettings></image>')
+
+
+leica_xml = ('<?xml version="1.0"?>\r\n<scn xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" uuid="urn:uuid:1" '
+             'xmlns="http://www.leica-microsystems.com/scn/2010/10/01">'
+             '<collection name="Test slide" uuid="urn:uuid:2" sizeX="25000000" sizeY="62500000"><barcode>U0NOLTQy</barcode>'
+             + leica_image('macro', (160, 400), [(160, 400, 0, None, None, ifd_of['macro0']), (40, 100, 1, None, None, ifd_of['macro1'])],
+                           (25000000, 62500000, 0, 0, 0), 'brightfield', 0.6)
+             + leica_image('bright', (256, 192), [(256, 192, 0, None, None, ifd_of['region0']), (64, 48, 1, None, None, ifd_of['region1'])],
+                           (128000, 96000, 5000000, 20000000, 0), 'brightfield', 20)
+             + leica_image('fluo', (128, 96), [(128 if r == 0 else 32, 96 if r == 0 else 24, r, c, z, ifd_of[f'f{r} c{c} z{z}'])
+                                               for r in range(2) for c in range(2) for z in range(2)],
+                           (32000, 24000, 8000000, 21000000, 1000), 'fluorescence', 40,
+                           '<channelSettings><channel index="0" name="DAPI|Empty" rgb="#0000ff" />'
+                           '<channel index="1" name="FITC|Empty" rgb="#00ff00" /></channelSettings>')
+             + '</collection></scn>')
+with tifffile.TiffWriter(path('leica.scn'), bigtiff=True) as tw:
+    for k, (name, data) in enumerate(leica_ifds):
+        tw.write(data, photometric='rgb' if data.ndim == 3 else 'minisblack', compression='zlib', tile=(16, 16),
+                 description=leica_xml if k == 0 else None, software='', metadata=None)
+
 print('fixtures written to', OUT)

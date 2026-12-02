@@ -2,7 +2,7 @@
 
 View **TIFF** and **BigTIFF** images directly in VS Code, including files far larger than memory.
 
-Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file and it opens in the viewer.
+Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2`, `.svs` (Aperio slide) or `.scn` (Leica slide) file and it opens in the viewer.
 
 ![A 4096 × 4096 shaded relief map of synthetic terrain, stored as JPEG tiles with overviews, fitted to the window; the status bar shows the map coordinates, the latitude and longitude, and the colour under the cursor](images/screenshot-relief.jpg)
 
@@ -13,6 +13,7 @@ Open any `.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2` or `.svs` (Aperio slide) file a
 - **Large images without overviews** (e.g. a DEM written without pyramid levels) are read once into an overview, which every zoomed-out view and the contrast statistics come from. **Gigapixel images without overviews** (e.g. whole-slide scans): the overview appears within about a second, zooming into any area shows it at full resolution almost immediately, and the zoomed-out view sharpens progressively, starting from the centre.
 - **Fast decoding**: compressed tiles are decoded, and averaged for zoomed-out views, on several processor cores at once (up to four). JPEG tiles are decoded by the browser's native decoder, in parallel, and at 1/2, 1/4 or 1/8 size when that is all the zoom needs; JPEG 2000 tiles at reduced size too. Deflate is inflated by the browser's zlib, and LZW and predictors by decoders of this extension, many times faster than the JavaScript ones of geotiff.js.
 - **Pyramids / overviews**, as reduced-resolution images (e.g. Cloud Optimized GeoTIFF), in SubIFDs (e.g. OME-TIFF), or as the levels of an Aperio slide (SVS) or a Philips TIFF slide: the smallest level that is sharp enough is used automatically. A slide's thumbnail, label and macro images are pages of their own.
+- **Leica SCN** slides (`.scn`): the XML says which IFD is which. Each region scanned is a series, with its pyramid, and the macro image another; fluorescence channels (each in its own IFD) are shown together, in the colours and with the names the slide gives, and focal planes as Z sections. Each image's pixel size gives a scale bar and positions in µm, and the info panel shows the barcode, objective, illumination and where the region is on the slide.
 - **Philips TIFF** slides: each level is placed by its pixel spacing (its size is padded to whole tiles), tiles that were never written are white, and the label and macro images stored in the XML are pages too. The size of a pixel gives a scale bar and positions in µm, and the info panel shows the barcode, scanner and acquisition date.
 - **Multi-page** files: switch pages from the toolbar or with <kbd>PageUp</kbd> / <kbd>PageDown</kbd>.
 - **OME-TIFF**: the OME-XML says what the planes are. Each image (series) is shown with its channels together, in the colours and with the names the file gives; its Z sections and time points are chosen with sliders, or <kbd>PageUp</kbd> / <kbd>PageDown</kbd> (Z) and <kbd>Shift</kbd>+<kbd>PageUp</kbd> / <kbd>PageDown</kbd> (T), and keep one contrast. A scale bar and the position in µm come from the size of a pixel, and the info panel summarises the series. (The planes of a multi-file OME-TIFF that are in other files are not read.)
@@ -67,7 +68,7 @@ Pictures with 8 bits per sample or fewer are shown as they are, in grey, until y
 
 ## Using another editor for TIFF files
 
-This viewer is registered as the default editor for TIFF files. To open a file with something else, right-click it and choose **Open With…**. To change the default, use the `workbench.editorAssociations` setting.
+This viewer is registered as the default editor for TIFF files (`.tif`, `.tiff`, `.btf`, `.tf8`, `.tf2`, `.svs` and `.scn`). To open a file with something else, right-click it and choose **Open With…**. To change the default, use the `workbench.editorAssociations` setting: for example, if you work with Godot's binary scenes, which are also `.scn` files, map `*.scn` to `default`.
 
 ## Limitations
 
@@ -113,6 +114,7 @@ Set the version in `package.json` and write its section in `CHANGELOG.md`, then 
 - `src/webview/ccitt.ts`: CCITT T.4 / T.6 fax decoder.
 - `src/webview/stack.ts`: hyperstacks (channels, Z sections, time points) as OME-TIFF and ImageJ describe them, which `tiff.ts` turns into pages; units of length and time.
 - `src/webview/ome.ts`: OME-XML: the images of an OME-TIFF, their channels, Z sections and time points, and which IFD holds each plane.
+- `src/webview/leica.ts`: Leica SCN's XML: the regions and macro of a slide, the IFD of each resolution, channel and focal plane, and where each region is.
 - `src/webview/philips.ts`: Philips TIFF's XML: the scale of each level, the size of a pixel, the label and macro JPEGs, and what the info panel shows.
 - `src/webview/imagej.ts`: ImageJ's description and IJMetadata tag: the hyperstack, its calibration, and each channel's LUT and display range.
 - `src/webview/lzw.ts`, `lzma.ts`: LZW and LZMA decoders (LZMA: the .xz container, LZMA2 and the Delta filter, which libtiff applies first).
